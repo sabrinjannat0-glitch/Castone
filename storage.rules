@@ -1,0 +1,101 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isKsuLocal() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower().matches('^[^@]+@ksu\\.local$');
+    }
+
+    function personId() {
+      return request.auth.token.email.lower().split('@')[0];
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && firestore.exists(/databases/(default)/documents/admins/$(request.auth.uid));
+    }
+
+    function rosterExists(id) {
+      return firestore.exists(/databases/(default)/documents/roster/$(id));
+    }
+
+    function rosterData(id) {
+      return firestore.get(/databases/(default)/documents/roster/$(id)).data;
+    }
+
+    function assignedMentorId(data) {
+      return ('mentorId' in data && data.mentorId is string && data.mentorId != '')
+        ? data.mentorId.lower()
+        : (('mentor_id' in data && data.mentor_id is string && data.mentor_id != '') ? data.mentor_id.lower() : '');
+    }
+
+    function isStudentUser(id) {
+      return isKsuLocal()
+        && personId() == id
+        && rosterExists(id)
+        && rosterData(id).get('role', '') == 'student';
+    }
+
+    function isMentorUser(id) {
+      return isKsuLocal()
+        && personId() == id
+        && rosterExists(id)
+        && rosterData(id).get('role', '') == 'mentor';
+    }
+
+    function isAssignedMentorForStudent(studentId, mentorId) {
+      return (
+        rosterExists(studentId)
+        && rosterData(studentId).get('role', '') == 'student'
+        && assignedMentorId(rosterData(studentId)) == mentorId
+      ) || (
+        firestore.exists(/databases/(default)/documents/checklists/$(studentId))
+        && assignedMentorId(firestore.get(/databases/(default)/documents/checklists/$(studentId)).data) == mentorId
+      );
+    }
+
+    // 1. Student Task Proof Uploads: taskProofs/{studentId}/{taskId}/{fileName}
+    // - Images or PDF only, max 8 MB
+    // - Writable by that student; readable by that student, their assigned mentor, and admins
+    match /taskProofs/{studentId}/{taskId}/{fileName} {
+      allow read: if isAdmin()
+        || isStudentUser(studentId)
+        || (isMentorUser(personId()) && isAssignedMentorForStudent(studentId, personId()));
+
+      allow create, update: if isStudentUser(studentId)
+        && request.resource != null
+        && request.resource.size <= 8 * 1024 * 1024
+        && (
+          request.resource.contentType.matches('image/.*')
+          || request.resource.contentType == 'application/pdf'
+        );
+
+      allow delete: if isAdmin() || isStudentUser(studentId);
+    }
+
+    // 2. Mentor Monthly Report PDFs: mentorReports/{mentorId}/{month}/{fileName}
+    // - PDF only (.pdf extension + application/pdf), max 10 MB
+    // - Create-only by that mentor (resource == null blocks overwrites, request.resource != null blocks deletes); readable by that mentor and admins
+    match /mentorReports/{mentorId}/{month}/{fileName} {
+      allow read: if isAdmin() || isMentorUser(mentorId);
+
+      allow write: if resource == null
+        && request.resource != null
+        && isMentorUser(mentorId)
+        && fileName.matches('.*\\.pdf$')
+        && request.resource.contentType == 'application/pdf'
+        && request.resource.size <= 10 * 1024 * 1024;
+    }
+
+    // Default deny everything else
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

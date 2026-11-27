@@ -35,8 +35,20 @@ export const translations = {
     urgentSystemAlertsTitle: "Urgent System Alerts",
     urgentSystemAlertsHeading: "🚨 Urgent System Alerts",
     acknowledgeAllBtn: "Acknowledge all",
-    enablePushPrompt: "Enable OS / Mobile Push Alerts for critical deadlines",
+    enablePushPrompt: "Receive urgent ARC & report deadline alerts in your mobile notification bar",
     enableBtn: "Enable",
+    btnEnableMobileAlerts: "🔔 Enable Mobile Alerts",
+    mobileAlertsActiveLabel: "✓ Mobile notification bar alerts active",
+    btnSendTestAlert: "Test Alert",
+    enablePushPromptIosHomeScreen: "On iPhone/iPad Safari: tap Share → Add to Home Screen, open the app, then tap Enable Mobile Alerts",
+    toastIosHomeScreenRequiredTitle: "Add to Home Screen Required (iOS)",
+    toastIosHomeScreenRequiredMsg: "On iOS Safari, open Share → Add to Home Screen first, then tap Enable Mobile Alerts inside the installed app.",
+    toastPushBlockedTitle: "Mobile Alerts Blocked",
+    toastPushBlockedMsg: "Notification permission is blocked in browser settings. Enable notifications for this site to receive mobile bar alerts.",
+    toastPushUnsupportedTitle: "Notifications Not Supported",
+    toastPushUnsupportedMsg: "This browser does not support system bar push notifications.",
+    testAlertTitle: "KSU Compass Mobile Alerts Enabled",
+    testAlertBody: "Urgent ARC warnings and report deadline notices will appear here in your notification bar.",
     noActiveUrgentAlerts: "No active urgent alerts.",
     noActiveUrgentInstitutionalAlerts: "No active urgent institutional alerts.",
     adminUrgentBellNote:
@@ -50,7 +62,7 @@ export const translations = {
     changePasswordBtn: "Change password",
     logoutBtn: "Log out",
     passwordReminderText:
-      "You are still using your initial password. For your security, please set a new password.",
+      "You are currently using a temporary password. For your security, please set a personal password.",
     dismissBtn: "Dismiss",
     floatingChatLabel: "Chat",
 
@@ -89,7 +101,7 @@ export const translations = {
     signInAsAdmin: "Sign in as Admin →",
     signupBtn: "Need an account? Sign up",
     officeContactInfo:
-      "Contact the International Office to reset your password. Please visit the Global Office (Building 30, Room 201-4) with your student or mentor ID.",
+      "Accounts and temporary passwords are issued in person by the International Office. If you need a new account or forgot your password, please visit the Global Office (Building 30, Room 201-4) with your student or mentor ID.",
     forgotPasswordTitle: "Password Help",
     closeBtn: "Close",
     cancelBtn: "Cancel",
@@ -100,6 +112,7 @@ export const translations = {
     newPasswordLabel: "New Password (at least 10 characters)",
     confirmPasswordLabel: "Confirm New Password",
     updatePasswordBtn: "Update Password",
+    updatingPasswordBtn: "Updating...",
 
     // Auth & Password Errors / Toasts
     errFillAllPasswordFields: "Please fill in all password fields.",
@@ -108,9 +121,11 @@ export const translations = {
     errPasswordMismatch: "New password and confirmation do not match.",
     errMustSignInToChangePw: "You must be signed in to change your password.",
     errCurrentPasswordIncorrect: "Current password is incorrect.",
+    errWeakPasswordAuth: "Please choose a stronger password (at least 10 characters).",
+    errNetworkPasswordUpdate: "Network error while updating password. Please try again.",
     errCouldNotUpdatePassword: "Could not update password.",
     toastPasswordUpdatedTitle: "Password Updated",
-    toastPasswordUpdatedMsg: "Your password has been changed.",
+    toastPasswordUpdatedMsg: "Password updated successfully.",
     errEnterIdAndPassword: "Please enter both your ID and password.",
     errIncorrectIdOrPassword: "Incorrect ID or password.",
     errTooManyRequests: "Too many login attempts. Please wait a moment and try again.",
@@ -118,6 +133,8 @@ export const translations = {
     errNotAuthorizedAdmin: "This account is not authorized as an administrator.",
     errIncorrectEmailOrPassword: "Incorrect email or password.",
     errAdminSignInFailed: "Admin sign-in failed.",
+    errFirestorePermissionDenied: "Firestore permission denied. Please deploy firestore.rules to Firebase (or check your admins/{uid} access).",
+    errNetworkUnavailable: "Cannot reach Firestore. Check your internet connection or ad-blocker/firewall settings.",
     toastWelcomeBackTitle: "Welcome back!",
     toastAdminSignedInMsg: "Signed in to the International Office portal.",
 
@@ -179,6 +196,7 @@ export const translations = {
     officialUpdatesCount: "{count} official update(s)",
     toastFileTooLargeTitle: "File Too Large",
     toastFileTooLargeMsg: "Please upload an image or PDF smaller than 8 MB.",
+    toastProofTooLargeForFirestoreMsg: "Encoded file exceeds the Firestore document limit (~600 KB max per proof).",
     toastArcProofUploadedMsg: "Your ARC proof document has been uploaded.",
     toastTaskProofUploadedMsg: "Your proof document has been uploaded.",
     toastUploadErrorTitle: "Upload Error",
@@ -404,6 +422,9 @@ export const translations = {
     kpiFromLastMonth: "0% average progress",
     adminStudentsCompletedOfTotal: "{done} of {total} students completed",
     kpiArcProofsToReview: "ARC proofs to review",
+    kpiPendingArcReceipt: "Pending ARC card receipt",
+    kpiPendingArcReceiptSub: "{count} confirmed received",
+    kpiPendingArcReceiptDefaultSub: "0 confirmed received",
     kpiRequiresAttention: "0 pending review",
     adminPendingReviewCount: "{count} pending review",
     kpiActiveMentors: "Active mentors",
@@ -424,8 +445,8 @@ export const translations = {
     noArcSubmissionsFound: "No ARC proof submissions found (0).",
     showingSubmissionsCount: "Showing {count} submissions",
     noWarningDispatchedYet: "No warning dispatched yet",
-    btnSendWarningPendingStudents: "🚨 Send Warning to Pending Students",
-    lastWarningSentBadge: "✓ Last sent: {date} ({count} pending)",
+    btnSendWarningPendingStudents: "🚨 Send Warning to Non-Receiving Students",
+    lastWarningSentBadge: "✓ Last sent: {date} ({count} non-receiving)",
     sentCooldownBtn: "⏳ Sent ({sec}s cooldown)",
     sendingReminderSpinner: "Sending reminder...",
     recentlyLabel: "Recently",
@@ -438,7 +459,7 @@ export const translations = {
       "An urgent reminder was just dispatched. Please wait {sec}s before sending again.",
     toastUrgentReminderSentTitle: "Urgent Reminder Sent",
     toastUrgentReminderSentMsg:
-      "Urgent reminder successfully sent to {count} pending student(s).",
+      "Urgent reminder successfully sent to {count} non-receiving student(s).",
     modalUrgentReminderDispatchedTitle: "✅ Urgent Reminder Dispatched",
     modalUrgentReminderDispatchedMeta:
       "High-priority blocking popup & OS push notification (\"{message}\") dispatched strictly to pending Students requiring explicit acknowledgment. Mentors do not receive ARC alerts.",
@@ -482,6 +503,8 @@ export const translations = {
     toastCsvImportCompleteTitle: "CSV Import Complete",
     toastCsvImportErrorTitle: "CSV Import Error",
     toastCsvImportErrorMsg: "Failed to parse CSV file.",
+    errInvalidCsvIdSkipped: "Skipped row with invalid ID \"{id}\" (IDs cannot be empty or contain '/').",
+    csvImportingProgress: "Importing {done} / {total}...",
     needsAttentionTitle: "Needs attention",
     needsAttentionSub: "Urgent items requiring staff coordination",
     attentionArcCountLabel: "{count} students",
@@ -739,15 +762,39 @@ export const translations = {
     toastArcDistributionSavedMsg: "Updated ARC distribution settings in settings/portalConfig.",
     adminArcFollowupTitle: "ARC not received — Follow-Up & Counts",
     adminArcFollowupSub: "Student ARC pick-up status (self-reported)",
+    adminPendingArcReceiptTitle: "Pending ARC Card Receipt",
+    adminPendingArcToggleHeading: "Pending ARC Card Receipt ({count} Students)",
+    adminPendingArcToggleHeadingSingle: "Pending ARC Card Receipt (1 Student)",
+    adminPendingArcReceiptSub:
+      "Click header to expand or collapse non-receiving students list",
+    pendingArcCollapsedFooter: "List collapsed — click header above to expand {total} non-receiving students",
+    pendingArcReceiptCountBadge: "{count} Students Yet to Receive ARC Card",
+    pendingArcReceiptSingleBadge: "1 Student Yet to Receive ARC Card",
     selfReportedBadge: "self-reported",
     arcCountReceivedLabel: "Received (self-reported)",
     arcCountNotReceivedLabel: "Not received (self-reported)",
     arcCountNoAnswerLabel: "No answer yet (self-reported)",
+    arcCountReceivedCardLabel: "Confirmed Received",
+    arcCountNotReceivedCardLabel: "Yet to Receive ARC Card",
+    searchPendingArcReceiptPlaceholder: "Search student ID, name, department, or mentor...",
     arcNotReceivedListHeading: "ARC not received (self-reported)",
     thStudentName: "NAME",
     thDepartment: "DEPARTMENT",
     thDateReported: "DATE REPORTED",
     noArcNotReceivedStudents: "0 students currently reporting ARC not received.",
+    noPendingArcReceiptStudents: "All students have confirmed receiving their ARC card.",
+    noMatchingPendingArcStudents: "No non-receiving students match your search.",
+    showingPendingArcStudents: "Showing {shown} of {total} students yet to receive ARC card",
+    unassignedMentorLabel: "Unassigned",
+    iReceivedMyArcCardLabel: "I received my ARC card",
+    arcReceiptStatusNotReceived: "Not Received",
+    arcReceiptStatusReceived: "Received",
+    arcReceiptStatusConfirmedOn: "Received ({date})",
+    toastArcReceivedSavedTitle: "ARC Card Receipt Confirmed",
+    toastArcReceivedSavedMsg: "Your ARC card receipt has been saved.",
+    toastArcReceiptClearedTitle: "ARC Card Marked Not Received",
+    toastArcReceiptClearedMsg: "Your ARC card status has been updated to Not Received.",
+    btnCloseSettings: "✕ Close",
     arcStatusReceivedSelfReported: "Received (self-reported)",
     arcStatusNotReceivedSelfReported: "Not received (self-reported)",
     arcStatusNoAnswerYet: "No answer yet",
@@ -772,8 +819,8 @@ export const translations = {
     urgentArcAlertTitle: "Urgent ARC Application & Deadline Notice",
     internationalOfficeSender: "International Office (Admin)",
     urgentArcAlertMeta:
-      "Official Deadline: {due} · Upload your Alien Registration Card (ARC) proof immediately.",
-    urgentArcAlertCta: "⇪ Acknowledge & Upload ARC Proof",
+      "Official Deadline: {due} · Confirm whether you have received your ARC card on your checklist.",
+    urgentArcAlertCta: "✓ Acknowledge & Go to ARC Checklist",
     urgentMentorAlertTitle: "Critical Monthly Report Unsubmitted ({month})",
     urgentMentorAlertMeta:
       "{monthLabel} ({monthKey}) · Current progress: {count}/{max} Session PDFs Submitted",
@@ -888,11 +935,81 @@ export const translations = {
 
     // General Fallbacks & Sync Errors
     uploadSuccess: "Document uploaded successfully!",
+    uploadError: "Upload Failed",
     somethingWrong: "Something went wrong. Please try again.",
     syncErrorTitle: "Sync Failed",
     syncErrorMessage:
       "Could not sync with the server. Please check your connection and try again.",
-    retryBtn: "Retry"
+    syncErrorPermissionMsg:
+      "Permission denied ({code}). Check your account role/mentor assignment or deployed firestore.rules.",
+    syncErrorIndexMsg:
+      "Firestore index or precondition required ({code}). Check firestore.indexes.json.",
+    syncErrorWithCode:
+      "Could not sync with the server ({code}). Please try again.",
+    chatThreadLoadErrorMsg: "Could not load messages ({code}).",
+    retryBtn: "Retry",
+
+    // Phase 1: Account Provisioning, Password Reset & Security
+    forcedPasswordChangeNotice:
+      "Security Notice: You are signing in with a temporary password. You must set a new personal password before accessing the portal.",
+    btnCreateLoginAccounts: "Create login accounts for new people",
+    btnSecureDefaultAccounts: "Secure old default-password accounts",
+    btnResetPasswordShort: "Reset password",
+    resettingPasswordShort: "Resetting...",
+    provisioningAccountsBtnBusy: "Creating accounts...",
+    securingDefaultAccountsBtnBusy: "Securing accounts...",
+    csvPromptCreateAccountsHeading: "Create login accounts for newly added people",
+    csvPromptCreateAccountsDesc:
+      "People added via CSV cannot sign in until an administrator generates their temporary passwords.",
+    btnCsvCreateAccounts: "Create Login Accounts Now",
+    credentialsModalTitleProvision: "Issued Login Credentials",
+    credentialsModalTitleReset: "Temporary Password Issued",
+    credentialsModalTitleMigration: "Secured Default-Password Accounts",
+    credentialsHandoutWarning:
+      "SECURITY WARNING: Hand temporary passwords out in person (check their ID card) and delete the downloaded CSV file immediately after distribution. Temporary passwords are never saved to Firestore and cannot be retrieved after closing this window.",
+    credentialsCreatedSummary: "{count} account(s) issued temporary passwords:",
+    credentialsNoneProvisioned:
+      "Every student and mentor on the roster already has a Firebase login account.",
+    credentialsNoneToSecure:
+      "No accounts needed migration — all existing @ksu.local users have already changed away from initial passwords.",
+    btnDownloadCredentialsCsv: "Download credentials CSV",
+    thCredId: "ID",
+    thCredName: "NAME",
+    thCredRole: "ROLE",
+    thCredTempPassword: "TEMP PASSWORD",
+    errAccountCallableFailed:
+      "Could not process account operation ({code}). Please verify Cloud Functions are deployed or running.",
+    errAccountPermissionDenied:
+      "Admin permission denied ({code}). Verify your admin record and try again.",
+    toastCredentialsCsvDownloadedTitle: "Credentials CSV Downloaded",
+    toastCredentialsCsvDownloadedMsg:
+      "Distribute passwords in person and delete this file immediately afterward.",
+    legacyMigrationCardTitle: "🔄 Legacy Data Migration",
+    legacyMigrationCardSub:
+      "Move legacy inline files to Cloud Storage and legacy message arrays into subcollections. Safe to re-run anytime.",
+    btnMigrateLegacyFiles: "📦 Migrate Legacy Files",
+    btnMigrateLegacyChats: "💬 Migrate Legacy Chats",
+    migratingLegacyFiles: "Migrating files...",
+    migratingLegacyChats: "Migrating chats...",
+    toastMigrateLegacyFilesTitle: "Legacy Files Migrated",
+    toastMigrateLegacyFilesMsg:
+      "Moved {taskProofsMigrated} task proofs and {reportPdfsMigrated} report PDFs to Cloud Storage (checklists: {checklistsUpdated}, reports: {monthlyReportsUpdated}, legacy records cleaned: {reportFilesUpdated}).",
+    toastMigrateLegacyChatsTitle: "Legacy Chats Migrated",
+    toastMigrateLegacyChatsMsg:
+      "Scanned {chatsScanned} threads, migrated {chatsMigrated}, copied {messagesCopied} messages to subcollections.",
+    errMigrationFailed:
+      "Migration failed ({code}). Please check Cloud Functions and try again.",
+    unsupportedProofFileType:
+      "Only image files (PNG, JPG, WebP, GIF) or PDF (.pdf) documents are allowed.",
+    proofMax8MbMsg: "Please upload a file smaller than 8 MB.",
+    pdfMax10MbMsg: "Each PDF file must be 10 MB or smaller.",
+    fileUploadToStorageFailed:
+      "Could not upload file to Cloud Storage ({code}). Please try again.",
+    loadingDocumentPreview: "Loading document preview from secure storage...",
+    filePreviewLoadFailed:
+      "Could not load file preview from Storage ({code}).",
+    noStoragePdfToView:
+      "This PDF file could not be found in Cloud Storage or legacy data."
   },
 
   ko: {
@@ -926,8 +1043,20 @@ export const translations = {
     urgentSystemAlertsTitle: "긴급 시스템 알림",
     urgentSystemAlertsHeading: "🚨 긴급 시스템 알림",
     acknowledgeAllBtn: "모두 확인",
-    enablePushPrompt: "중요 마감일 알림을 위해 OS / 모바일 푸시 알림 활성화",
+    enablePushPrompt: "긴급 ARC 및 보고서 마감 알림을 모바일 상단 알림창에서 받아보세요",
     enableBtn: "활성화",
+    btnEnableMobileAlerts: "🔔 모바일 알림 허용",
+    mobileAlertsActiveLabel: "✓ 모바일 상단 알림 활성화됨",
+    btnSendTestAlert: "테스트 알림",
+    enablePushPromptIosHomeScreen: "iPhone/iPad Safari: 공유(□↑) → 홈 화면에 추가 후 앱에서 모바일 알림 허용을 누르세요",
+    toastIosHomeScreenRequiredTitle: "홈 화면 추가 필요 (iOS)",
+    toastIosHomeScreenRequiredMsg: "iOS Safari에서는 먼저 공유 → '홈 화면에 추가'로 설치한 뒤 앱 내에서 모바일 알림 허용을 눌러주세요.",
+    toastPushBlockedTitle: "알림 권한 차단됨",
+    toastPushBlockedMsg: "브라우저 설정에서 알림 권한이 차단되어 있습니다. 사이트 설정에서 알림을 허용해주세요.",
+    toastPushUnsupportedTitle: "알림 미지원 브라우저",
+    toastPushUnsupportedMsg: "현재 브라우저는 시스템 상단 알림 바 푸시를 지원하지 않습니다.",
+    testAlertTitle: "KSU Compass 모바일 알림 설정 완료",
+    testAlertBody: "긴급 ARC 공지 및 보고서 마감 알림이 이제 상단 알림 바에 표시됩니다.",
     noActiveUrgentAlerts: "현재 활성화된 긴급 알림이 없습니다.",
     noActiveUrgentInstitutionalAlerts: "현재 활성화된 대외교류처 긴급 알림이 없습니다.",
     adminUrgentBellNote:
@@ -941,7 +1070,7 @@ export const translations = {
     changePasswordBtn: "비밀번호 변경",
     logoutBtn: "로그아웃",
     passwordReminderText:
-      "현재 초기 비밀번호를 사용 중입니다. 보안을 위해 새 비밀번호로 변경해주세요.",
+      "현재 임시 비밀번호를 사용 중입니다. 보안을 위해 개인 비밀번호로 변경해주세요.",
     dismissBtn: "닫기",
     floatingChatLabel: "채팅",
 
@@ -980,7 +1109,7 @@ export const translations = {
     signInAsAdmin: "관리자로 로그인 →",
     signupBtn: "계정이 없으신가요? 가입하기",
     officeContactInfo:
-      "비밀번호를 재설정하려면 대외교류처로 문의하세요. 학생증 또는 멘토 ID를 지참하여 글로벌 오피스(30호관 201-4호)를 방문해주세요.",
+      "계정 및 임시 비밀번호는 대외교류처에서 대면으로 발급합니다. 계정이 없거나 비밀번호를 잊으셨다면 학생증 또는 멘토 ID를 지참하여 글로벌 오피스(30호관 201-4호)를 방문해주세요.",
     forgotPasswordTitle: "비밀번호 도움말",
     closeBtn: "닫기",
     cancelBtn: "취소",
@@ -991,6 +1120,7 @@ export const translations = {
     newPasswordLabel: "새 비밀번호 (10자 이상)",
     confirmPasswordLabel: "새 비밀번호 확인",
     updatePasswordBtn: "비밀번호 변경",
+    updatingPasswordBtn: "변경 중...",
 
     // Auth & Password Errors / Toasts
     errFillAllPasswordFields: "모든 비밀번호 입력란을 작성해주세요.",
@@ -999,6 +1129,8 @@ export const translations = {
     errPasswordMismatch: "새 비밀번호와 확인 비밀번호가 일치하지 않습니다.",
     errMustSignInToChangePw: "비밀번호를 변경하려면 로그인해야 합니다.",
     errCurrentPasswordIncorrect: "현재 비밀번호가 올바르지 않습니다.",
+    errWeakPasswordAuth: "더 안전한 비밀번호(10자 이상)를 입력해주세요.",
+    errNetworkPasswordUpdate: "비밀번호 변경 중 네트워크 오류가 발생했습니다. 다시 시도해주세요.",
     errCouldNotUpdatePassword: "비밀번호를 변경할 수 없습니다.",
     toastPasswordUpdatedTitle: "비밀번호 변경 완료",
     toastPasswordUpdatedMsg: "비밀번호가 성공적으로 변경되었습니다.",
@@ -1009,6 +1141,8 @@ export const translations = {
     errNotAuthorizedAdmin: "이 계정은 관리자 권한이 없습니다.",
     errIncorrectEmailOrPassword: "이메일 또는 비밀번호가 올바르지 않습니다.",
     errAdminSignInFailed: "관리자 로그인에 실패했습니다.",
+    errFirestorePermissionDenied: "Firestore 접근 권한이 거부되었습니다. Firebase에 firestore.rules가 배포되었는지(또는 admins/{uid} 권한을) 확인해주세요.",
+    errNetworkUnavailable: "Firestore에 연결할 수 없습니다. 인터넷 연결 또는 광고 차단/방화벽 설정을 확인해주세요.",
     toastWelcomeBackTitle: "환영합니다!",
     toastAdminSignedInMsg: "대외교류처 관리자 포털에 로그인되었습니다.",
 
@@ -1070,6 +1204,7 @@ export const translations = {
     officialUpdatesCount: "공식 공지 {count}건",
     toastFileTooLargeTitle: "파일 용량 초과",
     toastFileTooLargeMsg: "8MB 이하의 이미지 또는 PDF 파일을 업로드해주세요.",
+    toastProofTooLargeForFirestoreMsg: "인코딩된 파일 크기가 Firestore 문서 한도(증빙당 약 600KB 이하 권장)를 초과합니다.",
     toastArcProofUploadedMsg: "ARC 증빙 서류가 업로드되었습니다.",
     toastTaskProofUploadedMsg: "증빙 서류가 업로드되었습니다.",
     toastUploadErrorTitle: "업로드 오류",
@@ -1295,6 +1430,9 @@ export const translations = {
     kpiFromLastMonth: "평균 진행률 0%",
     adminStudentsCompletedOfTotal: "총 {total}명 중 {done}명 완료",
     kpiArcProofsToReview: "ARC 검토 대기 서류",
+    kpiPendingArcReceipt: "ARC 카드 미수령 학생",
+    kpiPendingArcReceiptSub: "{count}명 수령 확인 완료",
+    kpiPendingArcReceiptDefaultSub: "0명 수령 확인 완료",
     kpiRequiresAttention: "0건 대기 중",
     adminPendingReviewCount: "{count}건 심사 대기",
     kpiActiveMentors: "활동 중인 멘토",
@@ -1315,8 +1453,8 @@ export const translations = {
     noArcSubmissionsFound: "제출된 ARC 증빙 서류가 없습니다 (0건).",
     showingSubmissionsCount: "총 {count}건 표시 중",
     noWarningDispatchedYet: "발송된 경고 알림 없음",
-    btnSendWarningPendingStudents: "🚨 미제출 학생에게 긴급 경고 발송",
-    lastWarningSentBadge: "✓ 최근 발송: {date} (미제출 {count}명)",
+    btnSendWarningPendingStudents: "🚨 미수령 학생에게 긴급 경고 발송",
+    lastWarningSentBadge: "✓ 최근 발송: {date} (미수령 {count}명)",
     sentCooldownBtn: "⏳ 발송됨 ({sec}초 후 재발송 가능)",
     sendingReminderSpinner: "알림 발송 중...",
     recentlyLabel: "최근",
@@ -1329,7 +1467,7 @@ export const translations = {
       "방금 긴급 알림이 발송되었습니다. {sec}초 후에 다시 시도해주세요.",
     toastUrgentReminderSentTitle: "긴급 알림 발송 완료",
     toastUrgentReminderSentMsg:
-      "미제출 학생 {count}명에게 긴급 알림을 성공적으로 발송했습니다.",
+      "미수령 학생 {count}명에게 긴급 알림을 성공적으로 발송했습니다.",
     modalUrgentReminderDispatchedTitle: "✅ 긴급 알림 발송 완료",
     modalUrgentReminderDispatchedMeta:
       "미제출 학생들에게 확인 필수 팝업 및 OS 푸시 알림(\"{message}\")이 발송되었습니다. 멘토에게는 ARC 알림이 전송되지 않습니다.",
@@ -1373,6 +1511,8 @@ export const translations = {
     toastCsvImportCompleteTitle: "CSV 가져오기 완료",
     toastCsvImportErrorTitle: "CSV 가져오기 오류",
     toastCsvImportErrorMsg: "CSV 파일을 분석하는 데 실패했습니다.",
+    errInvalidCsvIdSkipped: "잘못된 ID \"{id}\" 행을 건너뛰었습니다(비어 있거나 '/' 문자를 포함할 수 없음).",
+    csvImportingProgress: "가져오는 중 {done} / {total}...",
     needsAttentionTitle: "긴급 조치 필요 항목",
     needsAttentionSub: "행정 담당자의 확인 및 조치가 필요한 항목",
     attentionArcCountLabel: "학생 {count}명",
@@ -1630,15 +1770,39 @@ export const translations = {
     toastArcDistributionSavedMsg: "settings/portalConfig에 ARC 배부일 및 방문 안내 설정을 저장했습니다.",
     adminArcFollowupTitle: "ARC 미수령 학생 명단 및 수령 현황",
     adminArcFollowupSub: "외국인 유학생 외국인등록증(ARC) 수령 현황 (자가 보고 · self-reported)",
+    adminPendingArcReceiptTitle: "ARC 카드 수령 대기 명단",
+    adminPendingArcToggleHeading: "ARC 카드 수령 대기 명단 ({count}명)",
+    adminPendingArcToggleHeadingSingle: "ARC 카드 수령 대기 명단 (1명)",
+    adminPendingArcReceiptSub:
+      "제목을 클릭하여 ARC 카드 미수령 학생 목록을 펼치거나 접을 수 있습니다",
+    pendingArcCollapsedFooter: "목록 접힘 — 위 제목을 클릭하여 미수령 학생 {total}명을 확인하세요",
+    pendingArcReceiptCountBadge: "ARC 미수령 학생 {count}명",
+    pendingArcReceiptSingleBadge: "ARC 미수령 학생 1명",
     selfReportedBadge: "자가 보고 (self-reported)",
     arcCountReceivedLabel: "수령 완료 (자가 보고)",
     arcCountNotReceivedLabel: "미수령 (자가 보고)",
     arcCountNoAnswerLabel: "미응답 (자가 보고)",
+    arcCountReceivedCardLabel: "수령 확인 완료",
+    arcCountNotReceivedCardLabel: "ARC 카드 미수령",
+    searchPendingArcReceiptPlaceholder: "학번, 이름, 학과 또는 담당 멘토 검색...",
     arcNotReceivedListHeading: "ARC 미수령 학생 명단 (자가 보고)",
     thStudentName: "이름",
     thDepartment: "학과",
     thDateReported: "보고 일시",
     noArcNotReceivedStudents: "현재 ARC 미수령으로 보고한 학생이 없습니다 (0명).",
+    noPendingArcReceiptStudents: "모든 학생이 외국인등록증(ARC) 카드 수령을 확인했습니다.",
+    noMatchingPendingArcStudents: "검색 조건과 일치하는 미수령 학생이 없습니다.",
+    showingPendingArcStudents: "미수령 학생 총 {total}명 중 {shown}명 표시 중",
+    unassignedMentorLabel: "미배정",
+    iReceivedMyArcCardLabel: "외국인등록증(ARC) 카드를 수령했습니다",
+    arcReceiptStatusNotReceived: "미수령",
+    arcReceiptStatusReceived: "수령 완료",
+    arcReceiptStatusConfirmedOn: "수령 완료 ({date})",
+    toastArcReceivedSavedTitle: "ARC 카드 수령 확인 완료",
+    toastArcReceivedSavedMsg: "외국인등록증(ARC) 카드 수령 여부가 저장되었습니다.",
+    toastArcReceiptClearedTitle: "ARC 카드 미수령으로 변경됨",
+    toastArcReceiptClearedMsg: "외국인등록증(ARC) 수령 상태가 미수령으로 변경되었습니다.",
+    btnCloseSettings: "✕ 닫기",
     arcStatusReceivedSelfReported: "수령 완료 (자가 보고)",
     arcStatusNotReceivedSelfReported: "미수령 (자가 보고)",
     arcStatusNoAnswerYet: "미응답",
@@ -1663,8 +1827,8 @@ export const translations = {
     urgentArcAlertTitle: "외국인등록증(ARC) 신청 및 마감 기한 긴급 공지",
     internationalOfficeSender: "대외교류처 (관리자)",
     urgentArcAlertMeta:
-      "공식 마감 기한: {due} · 외국인등록증(ARC) 신청 증빙 서류를 즉시 업로드하세요.",
-    urgentArcAlertCta: "⇪ 확인 및 ARC 증빙 업로드",
+      "공식 마감 기한: {due} · 체크리스트에서 외국인등록증(ARC) 카드 수령 여부를 확인해주세요.",
+    urgentArcAlertCta: "✓ 확인 및 ARC 체크리스트로 이동",
     urgentMentorAlertTitle: "월간 활동 보고서 미제출 긴급 안내 ({month})",
     urgentMentorAlertMeta:
       "{monthLabel} ({monthKey}) · 현재 제출 현황: {count}/{max}건 상담 PDF 제출됨",
@@ -1777,11 +1941,81 @@ export const translations = {
 
     // General Fallbacks & Sync Errors
     uploadSuccess: "서류가 성공적으로 업로드되었습니다!",
+    uploadError: "업로드 실패",
     somethingWrong: "오류가 발생했습니다. 다시 시도해주세요.",
     syncErrorTitle: "동기화 실패",
     syncErrorMessage:
       "서버와 동기화하지 못했습니다. 네트워크 연결을 확인한 후 다시 시도해주세요.",
-    retryBtn: "다시 시도"
+    syncErrorPermissionMsg:
+      "권한이 거부되었습니다 ({code}). 계정 역할/멘토 배정 또는 firestore.rules 배포 상태를 확인해주세요.",
+    syncErrorIndexMsg:
+      "Firestore 인덱스 또는 사전 조건이 필요합니다 ({code}). firestore.indexes.json을 확인해주세요.",
+    syncErrorWithCode:
+      "서버와 동기화하지 못했습니다 ({code}). 다시 시도해주세요.",
+    chatThreadLoadErrorMsg: "대화 내역을 불러오지 못했습니다 ({code}).",
+    retryBtn: "다시 시도",
+
+    // Phase 1: Account Provisioning, Password Reset & Security
+    forcedPasswordChangeNotice:
+      "보안 안내: 임시 비밀번호로 로그인하셨습니다. 포털을 이용하기 전에 반드시 새 개인 비밀번호를 설정해주세요.",
+    btnCreateLoginAccounts: "신규 인원 로그인 계정 생성",
+    btnSecureDefaultAccounts: "기존 초기 비밀번호 계정 보안 전환",
+    btnResetPasswordShort: "비밀번호 초기화",
+    resettingPasswordShort: "초기화 중...",
+    provisioningAccountsBtnBusy: "계정 생성 중...",
+    securingDefaultAccountsBtnBusy: "보안 전환 중...",
+    csvPromptCreateAccountsHeading: "새로 추가된 인원의 로그인 계정 생성",
+    csvPromptCreateAccountsDesc:
+      "CSV로 추가된 인원은 관리자가 임시 비밀번호를 생성해야 로그인할 수 있습니다.",
+    btnCsvCreateAccounts: "지금 로그인 계정 생성",
+    credentialsModalTitleProvision: "발급된 로그인 계정 정보",
+    credentialsModalTitleReset: "임시 비밀번호 발급 완료",
+    credentialsModalTitleMigration: "기존 초기 비밀번호 계정 보안 전환 완료",
+    credentialsHandoutWarning:
+      "보안 경고: 임시 비밀번호는 반드시 본인 확인(신분증/학생증) 후 대면으로 전달하고, 전달 완료 즉시 다운로드한 CSV 파일을 삭제하세요. 임시 비밀번호는 Firestore에 저장되지 않으며 이 창을 닫으면 다시 확인할 수 없습니다.",
+    credentialsCreatedSummary: "총 {count}개 계정에 임시 비밀번호가 발급되었습니다:",
+    credentialsNoneProvisioned:
+      "명단에 있는 모든 학생과 멘토에게 이미 로그인 계정이 생성되어 있습니다.",
+    credentialsNoneToSecure:
+      "전환이 필요한 계정이 없습니다. 기존 모든 계정이 이미 개인 비밀번호로 변경되었습니다.",
+    btnDownloadCredentialsCsv: "계정 정보 CSV 다운로드",
+    thCredId: "아이디",
+    thCredName: "이름",
+    thCredRole: "역할",
+    thCredTempPassword: "임시 비밀번호",
+    errAccountCallableFailed:
+      "계정 작업을 처리할 수 없습니다 ({code}). Cloud Functions 배포 또는 실행 상태를 확인해주세요.",
+    errAccountPermissionDenied:
+      "관리자 권한이 거부되었습니다 ({code}). 관리자 계정을 확인한 후 다시 시도해주세요.",
+    toastCredentialsCsvDownloadedTitle: "계정 정보 CSV 다운로드됨",
+    toastCredentialsCsvDownloadedMsg:
+      "비밀번호를 대면으로 전달한 후 이 파일을 즉시 삭제하세요.",
+    legacyMigrationCardTitle: "🔄 기존 데이터 마이그레이션",
+    legacyMigrationCardSub:
+      "기존 인라인 파일을 Cloud Storage로, 기존 메시지 배열을 하위 컬렉션으로 안전하게 이전합니다. 중복 실행해도 안전합니다.",
+    btnMigrateLegacyFiles: "📦 기존 파일 Storage 이전",
+    btnMigrateLegacyChats: "💬 기존 채팅 하위 컬렉션 이전",
+    migratingLegacyFiles: "파일 이전 중...",
+    migratingLegacyChats: "채팅 이전 중...",
+    toastMigrateLegacyFilesTitle: "기존 파일 이전 완료",
+    toastMigrateLegacyFilesMsg:
+      "증빙 파일 {taskProofsMigrated}건과 보고서 PDF {reportPdfsMigrated}건을 Cloud Storage로 이전했습니다 (체크리스트 {checklistsUpdated}건, 보고서 {monthlyReportsUpdated}건, 기존 파일 문서 {reportFilesUpdated}건 정리).",
+    toastMigrateLegacyChatsTitle: "기존 채팅 이전 완료",
+    toastMigrateLegacyChatsMsg:
+      "채팅방 {chatsScanned}개 검사, {chatsMigrated}개 이전, 메시지 {messagesCopied}건을 하위 컬렉션으로 복사했습니다.",
+    errMigrationFailed:
+      "마이그레이션에 실패했습니다 ({code}). Cloud Functions 상태를 확인한 후 다시 시도해주세요.",
+    unsupportedProofFileType:
+      "이미지 파일(PNG, JPG, WebP, GIF) 또는 PDF(.pdf) 문서만 업로드할 수 있습니다.",
+    proofMax8MbMsg: "8MB 이하의 파일만 업로드할 수 있습니다.",
+    pdfMax10MbMsg: "각 PDF 파일은 10MB 이하만 업로드할 수 있습니다.",
+    fileUploadToStorageFailed:
+      "Cloud Storage에 파일을 업로드할 수 없습니다 ({code}). 다시 시도해주세요.",
+    loadingDocumentPreview: "보안 저장소에서 문서 미리보기를 불러오는 중...",
+    filePreviewLoadFailed:
+      "Storage에서 파일 미리보기를 불러올 수 없습니다 ({code}).",
+    noStoragePdfToView:
+      "Cloud Storage 또는 기존 데이터에서 이 PDF 파일을 찾을 수 없습니다."
   }
 };
 

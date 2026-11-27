@@ -3,7 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#2563eb" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="KSU Compass" />
   <title data-i18n="pageTitle">KSU Compass - International Student Onboarding</title>
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="icons/icon-192.png" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -60,8 +68,12 @@
               <button type="button" id="btn-mark-all-read" class="notif-mark-read-btn" data-i18n="acknowledgeAllBtn">Acknowledge all</button>
             </div>
             <div id="browser-push-permission-bar" class="browser-push-permission-bar" style="display: none;">
-              <span data-i18n="enablePushPrompt">Enable OS / Mobile Push Alerts for critical deadlines</span>
-              <button type="button" id="btn-enable-browser-push" class="btn-enable-push-sm" data-i18n="enableBtn">Enable</button>
+              <span id="browser-push-permission-text" data-i18n="enablePushPrompt">Receive urgent ARC &amp; report deadline alerts in your mobile notification bar</span>
+              <button type="button" id="btn-enable-browser-push" class="btn-enable-push-sm enable-mobile-alerts-trigger" data-i18n="btnEnableMobileAlerts">Enable Mobile Alerts</button>
+            </div>
+            <div id="browser-push-active-bar" class="browser-push-active-bar" style="display: none;">
+              <span data-i18n="mobileAlertsActiveLabel">✓ Mobile notification bar alerts active</span>
+              <button type="button" id="btn-test-browser-push" class="notif-mark-read-btn" data-i18n="btnSendTestAlert">Test Alert</button>
             </div>
             <div id="nav-notifications-list" class="notif-dropdown-list">
               <div class="notif-empty-state" data-i18n="noActiveUrgentAlerts">No active urgent alerts.</div>
@@ -97,11 +109,23 @@
   <div id="password-reminder-banner" class="password-reminder-banner" style="display: none; background: #fffbeb; border-bottom: 1px solid #fde68a; padding: 10px 24px; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
     <div style="display: flex; align-items: center; gap: 10px; font-size: 13.5px; color: #92400e;">
       <span>🔐</span>
-      <span id="password-reminder-text" data-i18n="passwordReminderText">You are still using your initial password. For your security, please set a new password.</span>
+      <span id="password-reminder-text" data-i18n="passwordReminderText">You are currently using a temporary password. For your security, please set a personal password.</span>
     </div>
     <div style="display: flex; align-items: center; gap: 8px;">
       <button type="button" id="btn-banner-change-password" class="btn-primary-action change-password-trigger-btn" style="padding: 6px 12px; font-size: 12.5px;" data-i18n="changePasswordBtn">Change password</button>
       <button type="button" id="btn-banner-dismiss-password" class="modal-btn" style="padding: 6px 10px; font-size: 12.5px;" data-i18n="dismissBtn">Dismiss</button>
+    </div>
+  </div>
+
+  <!-- User-Triggered Mobile Notification Bar Permission Banner (PWA Web Push) -->
+  <div id="mobile-alerts-cta-banner" class="mobile-alerts-cta-banner" style="display: none;">
+    <div style="display: flex; align-items: center; gap: 10px; font-size: 13.5px; color: #1e3a8a;">
+      <span>📲</span>
+      <span id="mobile-alerts-cta-text" data-i18n="enablePushPrompt">Receive urgent ARC &amp; report deadline alerts in your mobile notification bar</span>
+    </div>
+    <div style="display: flex; align-items: center; gap: 8px;">
+      <button type="button" id="btn-enable-mobile-alerts" class="btn-primary-action enable-mobile-alerts-trigger" style="padding: 6px 12px; font-size: 12.5px;" data-i18n="btnEnableMobileAlerts">🔔 Enable Mobile Alerts</button>
+      <button type="button" id="btn-dismiss-mobile-alerts-banner" class="modal-btn" style="padding: 6px 10px; font-size: 12.5px;" data-i18n="dismissBtn">Dismiss</button>
     </div>
   </div>
 
@@ -129,6 +153,7 @@
           <option value="ko" data-i18n="langOptionKo">한국어 (KO)</option>
         </select>
       </div>
+      <button type="button" class="btn-mobile-logout enable-mobile-alerts-trigger" id="btn-mobile-enable-alerts" style="margin-bottom: 8px; background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe;" data-i18n="btnEnableMobileAlerts">🔔 Enable Mobile Alerts</button>
       <button type="button" class="btn-mobile-logout change-password-trigger-btn" id="btn-mobile-change-password" style="margin-bottom: 8px; background: #f1f5f9; color: #0f172a; border-color: #cbd5e1;" data-i18n="changePasswordBtn">Change password</button>
       <button type="button" class="btn-mobile-logout logout-btn" data-i18n="logoutBtn">Log out</button>
     </div>
@@ -335,9 +360,6 @@
           <span id="student-arc-urgent-sub" data-i18n="defaultStudentArcUrgentSub">Official deadline set by the International Office</span>
         </div>
       </div>
-      <button type="button" class="btn-urgent-banner-action" id="btn-urgent-upload-arc" data-i18n="btnUrgentUploadArc">
-        ⇪ Upload ARC Proof →
-      </button>
     </div>
 
     <!-- Blue Progress Hero Banner with Circular Radial Gauge Chart -->
@@ -400,7 +422,7 @@
             </div>
           </li>
 
-          <!-- 2. ARC (Priority Accent + Dynamic Admin Deadline Display) -->
+          <!-- 2. ARC (Priority Accent + Dynamic Admin Deadline + Student Receipt Tracking) -->
           <li class="task-item-row priority-task" data-id="arc">
             <div class="task-left-info">
               <input type="checkbox" class="task-cb" />
@@ -411,12 +433,15 @@
                   <span class="arc-deadline-pill" id="student-arc-deadline-badge" data-i18n="arcDueNotSet">📅 Due: Not set</span>
                 </div>
                 <span class="task-sub-hint" data-i18n="taskHintArc">Required for all international students within 90 days of arrival</span>
-                <div id="student-arc-pickup-prompt" class="arc-pickup-prompt-box" style="display: none; margin-top: 10px;"></div>
+                <div id="student-arc-receipt-box" class="arc-receipt-confirm-box">
+                  <label class="arc-receipt-checkbox-label" for="student-arc-received-cb">
+                    <input type="checkbox" id="student-arc-received-cb" />
+                    <span data-i18n="iReceivedMyArcCardLabel">I received my ARC card</span>
+                  </label>
+                  <span id="student-arc-received-meta" class="arc-receipt-status-pill pending" data-i18n="arcReceiptStatusNotReceived">Not Received</span>
+                </div>
+                <div id="student-arc-pickup-prompt" class="arc-pickup-prompt-box" style="display: none; margin-top: 8px;"></div>
               </div>
-            </div>
-            <div class="task-right-actions">
-              <button type="button" class="btn-upload-proof doc-btn" data-task="arc" data-i18n="btnUploadProof">Upload proof</button>
-              <span class="doc-status-badge"></span>
             </div>
           </li>
 
@@ -721,11 +746,11 @@
       </div>
 
       <div class="kpi-card-box">
-        <div class="kpi-icon-square orange">📄</div>
+        <div class="kpi-icon-square orange">🪪</div>
         <div class="kpi-content-col">
-          <span class="kpi-label-text" data-i18n="kpiArcProofsToReview">ARC proofs to review</span>
+          <span class="kpi-label-text" data-i18n="kpiPendingArcReceipt">Pending ARC card receipt</span>
           <span class="kpi-value-text" id="kpi-admin-arc-queue">0</span>
-          <span class="kpi-sub-text" id="kpi-admin-arc-sub" style="color: #ea580c;" data-i18n="kpiRequiresAttention">0 pending review</span>
+          <span class="kpi-sub-text" id="kpi-admin-arc-sub" style="color: #ea580c;" data-i18n="kpiPendingArcReceiptDefaultSub">0 confirmed received</span>
         </div>
       </div>
 
@@ -739,109 +764,74 @@
       </div>
     </div>
 
-    <!-- Step 6: Self-Reported ARC Follow-Up ("ARC not received" list & counts) -->
+    <!-- Pending ARC Card Receipt Tracker (Collapsed by Default to Prevent 1,000-Row Clutter) -->
     <div class="admin-arc-reviews-box" id="admin-arc-followup-box">
-      <div class="arc-reviews-header">
-        <div class="arc-reviews-title-wrap">
+      <button
+        type="button"
+        class="arc-receipt-accordion-toggle"
+        id="btn-toggle-pending-arc-receipt"
+        aria-expanded="false"
+        aria-controls="admin-pending-arc-receipt-drawer"
+      >
+        <div class="arc-reviews-title-wrap" style="text-align: left;">
           <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-            <h3 data-i18n="adminArcFollowupTitle">ARC not received — Follow-Up &amp; Counts</h3>
-            <span class="status-pill-badge pending" data-i18n="selfReportedBadge">self-reported</span>
+            <h3 id="admin-pending-arc-toggle-heading" data-i18n="adminPendingArcReceiptTitle">Pending ARC Card Receipt</h3>
+            <span class="arc-pending-badge-pill" id="admin-arc-pending-receipt-badge">0 Students Yet to Receive ARC Card</span>
           </div>
-          <p data-i18n="adminArcFollowupSub">Student ARC pick-up status (self-reported)</p>
+          <p data-i18n="adminPendingArcReceiptSub">Students who have not yet confirmed receiving their ARC card on the Student Dashboard</p>
         </div>
-      </div>
+        <span class="arc-accordion-chevron" id="pending-arc-receipt-chevron" aria-hidden="true">▼</span>
+      </button>
 
-      <!-- Self-Reported Counts: received / not received / no answer yet -->
-      <div class="admin-kpi-grid" style="grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); margin-bottom: 16px;">
+      <!-- Summary Counts: Confirmed Received vs Yet to Receive ARC Card -->
+      <div class="admin-kpi-grid" style="grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); margin-top: 14px; margin-bottom: 14px;">
         <div class="kpi-card-box" style="padding: 14px 16px;">
           <div class="kpi-icon-square green">✓</div>
           <div class="kpi-content-col">
-            <span class="kpi-label-text" data-i18n="arcCountReceivedLabel">Received (self-reported)</span>
+            <span class="kpi-label-text" data-i18n="arcCountReceivedCardLabel">Confirmed Received</span>
             <span class="kpi-value-text" id="admin-arc-count-received">0</span>
           </div>
         </div>
         <div class="kpi-card-box" style="padding: 14px 16px;">
           <div class="kpi-icon-square orange">!</div>
           <div class="kpi-content-col">
-            <span class="kpi-label-text" data-i18n="arcCountNotReceivedLabel">Not received (self-reported)</span>
+            <span class="kpi-label-text" data-i18n="arcCountNotReceivedCardLabel">Yet to Receive ARC Card</span>
             <span class="kpi-value-text" id="admin-arc-count-not-received">0</span>
           </div>
         </div>
-        <div class="kpi-card-box" style="padding: 14px 16px;">
-          <div class="kpi-icon-square blue">?</div>
-          <div class="kpi-content-col">
-            <span class="kpi-label-text" data-i18n="arcCountNoAnswerLabel">No answer yet (self-reported)</span>
-            <span class="kpi-value-text" id="admin-arc-count-no-answer">0</span>
-          </div>
+      </div>
+
+      <!-- Collapsible 1,000-Student List Drawer (Hidden by Default) -->
+      <div id="admin-pending-arc-receipt-drawer" class="people-roster-accordion-body" hidden style="display: none; margin-top: 14px; border-top: 1px solid #e2e8f0; padding-top: 14px;">
+        <div class="arc-reviews-filter-bar" style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
+          <input type="text" id="admin-search-pending-arc-receipt" class="mentee-search-input" placeholder="Search student ID, name, department, or mentor..." data-i18n-placeholder="searchPendingArcReceiptPlaceholder" style="flex: 2; min-width: 220px; width: 320px; max-width: 100%;" />
+          <select id="admin-filter-pending-arc-dept" class="checklist-filter-select people-department-select" aria-label="Filter by Department" data-i18n-aria-label="filterByDepartmentAria" style="min-width: 190px; font-weight: 600;">
+            <option value="all" data-i18n="allDepartmentsOption">All Departments</option>
+          </select>
         </div>
-      </div>
 
-      <h4 style="margin: 0 0 10px; font-size: 14px; font-weight: 700; color: #0f172a;" data-i18n="arcNotReceivedListHeading">ARC not received (self-reported)</h4>
-      <div class="arc-table-container">
-        <table class="clean-admin-table" id="admin-arc-not-received-table">
-          <thead>
-            <tr>
-              <th data-i18n="thStudentName">NAME</th>
-              <th data-i18n="thStudentId">STUDENT ID</th>
-              <th data-i18n="thDepartment">DEPARTMENT</th>
-              <th data-i18n="thDateReported">DATE REPORTED</th>
-              <th data-i18n="thStatus">STATUS</th>
-            </tr>
-          </thead>
-          <tbody id="admin-arc-not-received-tbody">
-            <tr>
-              <td colspan="5" style="text-align: center; padding: 24px; color: #94a3b8;" data-i18n="noArcNotReceivedStudents">0 students currently reporting ARC not received.</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
-
-    <!-- Dedicated ARC Proof Reviews Section (Direct Table in Admin Dashboard) -->
-    <div class="admin-arc-reviews-box" id="admin-arc-card">
-      <div class="arc-reviews-header">
-        <div class="arc-reviews-title-wrap">
-          <h3 data-i18n="arcReviewsSectionTitle">ARC proof reviews</h3>
-          <p data-i18n="arcReviewsSectionSub">Student uploads come directly to the International Office</p>
+        <div class="arc-table-container" style="max-height: 460px; overflow-y: auto;">
+          <table class="clean-admin-table" id="admin-arc-not-received-table">
+            <thead>
+              <tr>
+                <th data-i18n="thStudentId">STUDENT ID</th>
+                <th data-i18n="thStudentName">NAME</th>
+                <th data-i18n="thDepartment">DEPARTMENT</th>
+                <th data-i18n="thAssignedMentor">ASSIGNED MENTOR</th>
+                <th data-i18n="thStatus">STATUS</th>
+              </tr>
+            </thead>
+            <tbody id="admin-arc-not-received-tbody"></tbody>
+          </table>
         </div>
-        <span class="arc-pending-badge-pill" id="admin-arc-pending-badge" data-i18n="kpiRequiresAttention">0 pending</span>
-      </div>
-
-      <div class="arc-reviews-filter-bar">
-        <input type="text" id="admin-search-arc-reviews" class="mentee-search-input" placeholder="Search student or ID..." data-i18n-placeholder="searchStudentOrIdPlaceholder" style="width: 280px;" />
-        <select id="admin-filter-arc-status" class="checklist-filter-select">
-          <option value="all" selected data-i18n="filterAllStatuses">All statuses</option>
-          <option value="pending" data-i18n="statusPending">Pending</option>
-          <option value="approved" data-i18n="statusApproved">Approved</option>
-          <option value="rejected" data-i18n="statusRejected">Rejected</option>
-        </select>
-      </div>
-
-      <div class="arc-table-container">
-        <table class="clean-admin-table" id="admin-arc-table">
-          <thead>
-            <tr>
-              <th data-i18n="thStudent">STUDENT</th>
-              <th data-i18n="thDocument">DOCUMENT</th>
-              <th data-i18n="thSubmitted">SUBMITTED</th>
-              <th data-i18n="thStatus">STATUS</th>
-              <th data-i18n="thAction">ACTION</th>
-            </tr>
-          </thead>
-          <tbody id="admin-arc-tbody">
-            <tr>
-              <td colspan="5" style="text-align: center; padding: 28px; color: #94a3b8;" data-i18n="noArcSubmissionsFound">No ARC proof submissions found (0).</td>
-            </tr>
-          </tbody>
-        </table>
       </div>
 
       <div class="arc-reviews-footer" style="flex-wrap: wrap; gap: 12px;">
-        <span id="admin-arc-table-count" data-i18n="noArcSubmissionsFound">Showing 0 submissions</span>
+        <span id="admin-arc-table-count">Showing 0 students yet to receive ARC card</span>
         <div class="arc-warning-action-group">
           <span id="arc-warning-status-badge" class="warning-dispatch-badge" data-i18n="noWarningDispatchedYet">No warning dispatched yet</span>
           <button type="button" id="btn-broadcast-arc-warning" class="btn-urgent-warning">
-            <span class="btn-warning-label" data-i18n="btnSendWarningPendingStudents">🚨 Send Warning to Pending Students</span>
+            <span class="btn-warning-label" data-i18n="btnSendWarningPendingStudents">🚨 Send Warning to Non-Receiving Students</span>
           </button>
         </div>
       </div>
@@ -917,14 +907,22 @@
 
     <!-- People Overview Card (Default Collapsed Accordion to Prevent 200+ Row Clutter) -->
     <div class="people-overview-card" id="admin-people-card" style="margin-bottom: 24px;">
-      <div class="people-overview-header">
+      <div class="people-overview-header" style="gap: 12px; flex-wrap: wrap;">
         <div>
           <h3 style="margin: 0 0 2px 0; font-size: 18px; font-weight: 800;" data-i18n="peopleOverviewTitle">People overview</h3>
           <p style="margin: 0; font-size: 13px; color: #64748b;" data-i18n="peopleOverviewSub">Manage students and mentors, filter by department, and auto-assign by department</p>
         </div>
-        <button type="button" class="btn-primary-action" id="btn-open-add-person">
-          + <span data-i18n="btnAddPerson">Add person</span>
-        </button>
+        <div class="people-header-actions" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+          <button type="button" class="btn-primary-action" id="btn-provision-accounts">
+            🔑 <span data-i18n="btnCreateLoginAccounts">Create login accounts for new people</span>
+          </button>
+          <button type="button" class="btn-secondary-action" id="btn-secure-default-accounts">
+            🛡️ <span data-i18n="btnSecureDefaultAccounts">Secure old default-password accounts</span>
+          </button>
+          <button type="button" class="btn-secondary-action" id="btn-open-add-person">
+            + <span data-i18n="btnAddPerson">Add person</span>
+          </button>
+        </div>
       </div>
 
       <div class="people-overview-tabs" id="people-overview-tabs" role="tablist" aria-label="People Directory Tabs" data-i18n-aria-label="peopleDirectoryTabsAria">
@@ -1032,14 +1030,17 @@
       </div>
     </div>
 
-    <!-- 3. Admin Dynamic Configuration & Deadline Settings Panel -->
-    <div class="admin-arc-reviews-box" id="admin-settings-box">
+    <!-- 3. Admin Dynamic Configuration & Deadline Settings Panel (hidden by default; toggled via Settings nav) -->
+    <div class="admin-arc-reviews-box" id="admin-settings-box" style="display: none;">
       <div class="arc-reviews-header">
         <div class="arc-reviews-title-wrap">
           <h3 data-i18n="adminSettingsHeading">⚙️ Portal &amp; ARC Deadline Settings</h3>
           <p data-i18n="adminSettingsSub">Configure the official Student ARC submission deadline and customize urgent banner copy</p>
         </div>
-        <span class="status-pill-badge approved" id="admin-settings-live-badge" data-i18n="liveSyncEnabledBadge">● Live Sync Enabled</span>
+        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+          <span class="status-pill-badge approved" id="admin-settings-live-badge" data-i18n="liveSyncEnabledBadge">● Live Sync Enabled</span>
+          <button type="button" class="btn-table-action settings-close-btn" id="btn-close-admin-settings" data-i18n="btnCloseSettings">✕ Close</button>
+        </div>
       </div>
 
       <div class="admin-settings-grid">
@@ -1088,47 +1089,6 @@
           </div>
         </div>
 
-        <!-- Reporting Cycle Months Configuration (settings/portalConfig) -->
-        <div class="settings-sub-card" id="admin-reporting-months-settings-card">
-          <h4 data-i18n="reportingMonthsCardTitle">📅 Reporting Cycle Months</h4>
-          <p data-i18n="reportingMonthsCardSub">Configure the active reporting semester and YYYY-MM months stored in settings/portalConfig. Defaults to the current academic semester.</p>
-
-          <div class="responsive-form-grid-2" style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px;">
-            <div class="auth-input-group" style="margin-bottom: 8px;">
-              <label class="auth-input-label" for="admin-reporting-semester-select" data-i18n="reportingSemesterSelectLabel">Academic Semester</label>
-              <select id="admin-reporting-semester-select" class="auth-input">
-                <option value="spring" data-i18n="reportingSpringOption">Spring Semester (Mar – Jun)</option>
-                <option value="fall" data-i18n="reportingFallOption">Fall Semester (Sep – Dec)</option>
-              </select>
-            </div>
-            <div class="auth-input-group" style="margin-bottom: 8px;">
-              <label class="auth-input-label" for="admin-reporting-year-input" data-i18n="reportingYearInputLabel">Academic Year</label>
-              <input type="number" id="admin-reporting-year-input" class="auth-input" min="2020" max="2035" step="1" />
-            </div>
-          </div>
-
-          <div style="display: flex; justify-content: flex-end; margin-bottom: 10px;">
-            <button type="button" class="btn-table-action" id="btn-reporting-current-semester-default" style="padding: 4px 10px; font-size: 11.5px;" data-i18n="btnUseCurrentSemesterDefault">↺ Use Current Semester Default</button>
-          </div>
-
-          <div class="auth-input-group" style="margin-bottom: 8px;">
-            <label class="auth-input-label" data-i18n="reportingMonthsListLabel">Active Reporting Months (YYYY-MM)</label>
-            <div id="admin-reporting-months-checkboxes" style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px;"></div>
-            <div style="display: flex; gap: 8px; margin-top: 10px; align-items: center;">
-              <input type="month" id="admin-reporting-custom-month-input" class="auth-input" placeholder="YYYY-MM" data-i18n-placeholder="addCustomReportingMonthPlaceholder" style="max-width: 170px; padding: 6px 10px; font-size: 12.5px;" />
-              <button type="button" class="btn-table-action" id="btn-add-reporting-month" style="padding: 6px 12px; font-size: 12px;" data-i18n="btnAddReportingMonth">+ Add Month</button>
-            </div>
-          </div>
-
-          <div class="deadline-preview-callout" id="admin-reporting-months-preview">
-            <span data-i18n="reportingMonthsPreviewLabel">Configured Reporting Months:</span> <strong id="admin-reporting-months-preview-val"></strong>
-          </div>
-
-          <div style="margin-top: 12px; display: flex; justify-content: flex-end;">
-            <button type="button" class="btn-primary-action" id="btn-save-reporting-months" data-i18n="btnSaveReportingMonths">💾 Save Reporting Months</button>
-          </div>
-        </div>
-
         <!-- Step 6: ARC Distribution Date & Office Pick-Up Info (settings/portalConfig) -->
         <div class="settings-sub-card" id="admin-arc-distribution-settings-card">
           <h4 data-i18n="arcDistributionCardTitle">🪪 ARC Distribution Date &amp; Office Pick-Up Info</h4>
@@ -1160,6 +1120,16 @@
 
           <div style="margin-top: 12px; display: flex; justify-content: flex-end;">
             <button type="button" class="btn-primary-action" id="btn-save-arc-distribution-settings" data-i18n="btnSaveArcDistributionSettings">💾 Save ARC Pick-Up Settings</button>
+          </div>
+        </div>
+
+        <!-- Legacy Data Migration (Cloud Functions -> Storage & Subcollection Chats) -->
+        <div class="settings-sub-card" id="admin-legacy-migration-card">
+          <h4 data-i18n="legacyMigrationCardTitle">🔄 Legacy Data Migration</h4>
+          <p data-i18n="legacyMigrationCardSub">Move legacy inline files to Cloud Storage and legacy message arrays into subcollections. Safe to re-run anytime.</p>
+          <div style="margin-top: 12px; display: flex; flex-wrap: wrap; gap: 10px;">
+            <button type="button" class="btn-table-action" id="btn-migrate-legacy-files" data-i18n="btnMigrateLegacyFiles">📦 Migrate Legacy Files</button>
+            <button type="button" class="btn-table-action" id="btn-migrate-legacy-chats" data-i18n="btnMigrateLegacyChats">💬 Migrate Legacy Chats</button>
           </div>
         </div>
       </div>
@@ -1495,7 +1465,7 @@
 
   <!-- 7B. CSV ROSTER IMPORT FEEDBACK MODAL -->
   <div id="csv-import-feedback-modal" class="modal-overlay" style="display: none;">
-    <div class="modal-card" style="max-width: 460px;">
+    <div class="modal-card" style="max-width: 480px;">
       <div class="modal-header">
         <h3 id="csv-feedback-modal-title" data-i18n="studentRosterImportCompleteTitle">Roster Import Complete</h3>
         <button type="button" class="modal-close-btn" id="csv-feedback-modal-close" aria-label="Close" data-i18n-aria-label="closeBtn">&times;</button>
@@ -1505,9 +1475,18 @@
           Successfully imported 0 Students. Auto-assigned 0 students to matching department mentors.
         </p>
         <div id="csv-feedback-modal-meta" style="font-size: 12.5px; color: #475569; margin: 0; line-height: 1.5;"></div>
+        <div id="csv-feedback-provision-prompt" style="display: none; margin-top: 14px; padding: 12px 14px; border-radius: 10px; background: #eff6ff; border: 1px solid #bfdbfe; color: #1e3a8a;">
+          <strong style="display: block; font-size: 13px; margin-bottom: 4px;" data-i18n="csvPromptCreateAccountsHeading">Create login accounts for newly added people</strong>
+          <p style="margin: 0; font-size: 12.5px; line-height: 1.45;" data-i18n="csvPromptCreateAccountsDesc">
+            People added via CSV cannot sign in until an administrator generates their temporary passwords.
+          </p>
+        </div>
       </div>
-      <div class="modal-footer">
-        <button type="button" class="btn-primary-action" id="csv-feedback-modal-ok" data-i18n="doneBtn">Done</button>
+      <div class="modal-footer" style="flex-wrap: wrap; gap: 8px;">
+        <button type="button" class="btn-primary-action" id="btn-csv-provision-accounts" style="display: none;">
+          🔑 <span data-i18n="btnCsvCreateAccounts">Create Login Accounts Now</span>
+        </button>
+        <button type="button" class="modal-btn" id="csv-feedback-modal-ok" data-i18n="doneBtn">Done</button>
       </div>
     </div>
   </div>
@@ -1567,26 +1546,38 @@
     </div>
   </div>
 
-  <!-- 10. CHANGE PASSWORD MODAL -->
+  <!-- 10. CHANGE PASSWORD MODAL (SUPPORTS BLOCKING FORCE-CHANGE MODE) -->
   <div id="change-password-modal" class="modal-overlay" style="display: none;">
     <div class="modal-card" style="max-width: 440px;">
       <div class="modal-header">
         <h3 data-i18n="changePasswordTitle">Change Password</h3>
         <button type="button" class="modal-close-btn" id="change-password-modal-close" aria-label="Close" data-i18n-aria-label="closeBtn">&times;</button>
       </div>
-      <form id="change-password-form" onsubmit="return false;">
+      <form id="change-password-form" novalidate onsubmit="return false;">
         <div class="modal-body" style="padding: 20px 24px; display: flex; flex-direction: column; gap: 14px;">
+          <div id="cp-forced-notice" style="display: none; padding: 10px 12px; border-radius: 8px; background: #fef3c7; border: 1px solid #f59e0b; color: #92400e; font-size: 12.5px; font-weight: 600; line-height: 1.45;" data-i18n="forcedPasswordChangeNotice">
+            Security Notice: You are signing in with a temporary password. You must set a new personal password before accessing the portal.
+          </div>
           <div class="auth-input-group">
             <label class="auth-input-label" for="cp-current-password" data-i18n="currentPasswordLabel">Current Password</label>
-            <input type="password" id="cp-current-password" class="auth-input" autocomplete="current-password" required />
+            <div class="auth-password-wrap">
+              <input type="password" id="cp-current-password" class="auth-input" autocomplete="current-password" required />
+              <button type="button" class="auth-password-toggle" data-target="cp-current-password" data-i18n="showPassword">Show</button>
+            </div>
           </div>
           <div class="auth-input-group">
             <label class="auth-input-label" for="cp-new-password" data-i18n="newPasswordLabel">New Password (at least 10 characters)</label>
-            <input type="password" id="cp-new-password" class="auth-input" autocomplete="new-password" minlength="10" required />
+            <div class="auth-password-wrap">
+              <input type="password" id="cp-new-password" class="auth-input" autocomplete="new-password" minlength="10" required />
+              <button type="button" class="auth-password-toggle" data-target="cp-new-password" data-i18n="showPassword">Show</button>
+            </div>
           </div>
           <div class="auth-input-group">
             <label class="auth-input-label" for="cp-confirm-password" data-i18n="confirmPasswordLabel">Confirm New Password</label>
-            <input type="password" id="cp-confirm-password" class="auth-input" autocomplete="new-password" minlength="10" required />
+            <div class="auth-password-wrap">
+              <input type="password" id="cp-confirm-password" class="auth-input" autocomplete="new-password" minlength="10" required />
+              <button type="button" class="auth-password-toggle" data-target="cp-confirm-password" data-i18n="showPassword">Show</button>
+            </div>
           </div>
           <p id="cp-error" class="error-text" style="color: #dc2626; font-size: 13px; margin: 0;"></p>
         </div>
@@ -1595,6 +1586,42 @@
           <button type="button" class="modal-btn" id="change-password-cancel-btn" data-i18n="cancelBtn">Cancel</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- 11. ADMIN ISSUED CREDENTIALS MODAL (IN-MEMORY ONLY, NEVER STORED TO FIRESTORE) -->
+  <div id="credentials-result-modal" class="modal-overlay" style="display: none;">
+    <div class="modal-card wide-modal" style="max-width: 680px;">
+      <div class="modal-header">
+        <h3 id="credentials-modal-title" data-i18n="credentialsModalTitleProvision">Issued Login Credentials</h3>
+        <button type="button" class="modal-close-btn" id="credentials-modal-close" aria-label="Close" data-i18n-aria-label="closeBtn">&times;</button>
+      </div>
+      <div class="modal-body" style="padding: 20px 24px;">
+        <div id="credentials-warning-banner" style="padding: 12px 14px; border-radius: 10px; background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; font-size: 13px; font-weight: 600; line-height: 1.5; margin-bottom: 14px;" data-i18n="credentialsHandoutWarning">
+          SECURITY WARNING: Hand temporary passwords out in person (check their ID card) and delete the downloaded CSV file immediately after distribution. Temporary passwords are never saved to Firestore and cannot be retrieved after closing this window.
+        </div>
+        <p id="credentials-modal-summary" style="margin: 0 0 10px; font-size: 14px; font-weight: 700; color: #0f172a;"></p>
+        <p id="credentials-empty-msg" style="display: none; margin: 0; font-size: 13.5px; color: #475569;"></p>
+        <div id="credentials-table-wrap" class="arc-table-container" style="max-height: 360px; overflow-y: auto; display: none;">
+          <table class="clean-admin-table">
+            <thead>
+              <tr>
+                <th data-i18n="thCredId">ID</th>
+                <th data-i18n="thCredName">NAME</th>
+                <th data-i18n="thCredRole">ROLE</th>
+                <th data-i18n="thCredTempPassword">TEMP PASSWORD</th>
+              </tr>
+            </thead>
+            <tbody id="credentials-modal-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="modal-footer" style="flex-wrap: wrap; gap: 8px;">
+        <button type="button" class="btn-primary-action" id="btn-download-credentials-csv" style="display: none;">
+          ⤓ <span data-i18n="btnDownloadCredentialsCsv">Download credentials CSV</span>
+        </button>
+        <button type="button" class="modal-btn" id="credentials-modal-ok" data-i18n="closeBtn">Close</button>
+      </div>
     </div>
   </div>
 

@@ -4832,6 +4832,169 @@ body {
   color: #b45309;
 }
 
+/* Student ARC Card Receipt Confirmation Box & Settings Close Button */
+.arc-receipt-confirm-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  transition: background 0.2s ease, border-color 0.2s ease;
+}
+
+.arc-receipt-confirm-box.is-received {
+  background: #f0fdf4;
+  border-color: #86efac;
+}
+
+.arc-receipt-checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f172a;
+  user-select: none;
+}
+
+.arc-receipt-checkbox-label input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  accent-color: #16a34a;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.arc-receipt-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.arc-receipt-status-pill.pending {
+  background: #fff7ed;
+  color: #c2410c;
+  border: 1px solid #fed7aa;
+}
+
+.arc-receipt-status-pill.received {
+  background: #dcfce7;
+  color: #15803d;
+  border: 1px solid #86efac;
+}
+
+.settings-close-btn {
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 700;
+  background: #f1f5f9;
+  color: #334155;
+  border: 1px solid #cbd5e1;
+}
+
+.settings-close-btn:hover {
+  background: #e2e8f0;
+  color: #0f172a;
+}
+
+/* Pending ARC Card Receipt Collapsible Accordion & Mobile Alerts Banner */
+.arc-receipt-accordion-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 14px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  cursor: pointer;
+  font-family: inherit;
+  transition: background 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.arc-receipt-accordion-toggle:hover {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+}
+
+.arc-receipt-accordion-toggle.expanded {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+}
+
+.arc-accordion-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  color: #334155;
+  font-size: 12px;
+  font-weight: 800;
+  flex-shrink: 0;
+  transition: transform 0.2s ease, background 0.2s ease, color 0.2s ease;
+}
+
+.arc-receipt-accordion-toggle.expanded .arc-accordion-chevron {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+}
+
+.people-roster-accordion-body {
+  animation: fadeSlideDown 0.18s ease-out;
+}
+
+@keyframes fadeSlideDown {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.mobile-alerts-cta-banner {
+  background: #eff6ff;
+  border-bottom: 1px solid #bfdbfe;
+  padding: 10px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.browser-push-active-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  background: #f0fdf4;
+  border-bottom: 1px solid #bbf7d0;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #166534;
+}
+
 @media (max-width: 768px) {
   .people-roster-filter-bar {
     flex-direction: column;

@@ -3,35 +3,53 @@
 // Firestore Cloud Persistence (Source of Truth)
 // ============================================================
 
-import { auth, db } from "./firebase-init.js";
 import {
-  createUserWithEmailAndPassword,
+  auth,
+  db,
+  functions,
+  storage,
+  getKsuMessaging,
+  WEB_PUSH_VAPID_PUBLIC_KEY
+} from "./firebase-init.js";
+import {
   signInWithEmailAndPassword,
   signOut,
   onAuthStateChanged,
-  deleteUser,
   updatePassword,
   EmailAuthProvider,
   reauthenticateWithCredential
 } from "https://www.gstatic.com/firebasejs/10.13.1/firebase-auth.js";
+import { httpsCallable } from "https://www.gstatic.com/firebasejs/10.13.1/firebase-functions.js";
 import {
   doc,
   setDoc,
+  updateDoc,
   getDoc,
   getDocs,
   deleteDoc,
+  writeBatch,
   collection,
   query,
   where,
   orderBy,
   onSnapshot
 } from "https://www.gstatic.com/firebasejs/10.13.1/firebase-firestore.js";
+import {
+  ref as storageRef,
+  uploadBytes,
+  getBlob,
+  getDownloadURL
+} from "https://www.gstatic.com/firebasejs/10.13.1/firebase-storage.js";
+import {
+  getToken,
+  onMessage
+} from "https://www.gstatic.com/firebasejs/10.13.1/firebase-messaging.js";
 import { t, getLang, setLang, onLangChange, getTaskLabel } from "./i18n.js";
 
 // ============================================================
 // 1. CONSTANTS & GLOBAL STATE
 // ============================================================
-const FILES_ENABLED = false;
+const FILES_ENABLED = true;
 const CORE_TASKS = ["housing", "arc", "phone", "bank", "insurance", "lms", "library", "transport"];
 const CYCLE_TOTAL_SESSIONS = 6;       // 6 reports/sessions across a 3-month cycle
 const CYCLE_MAX_MONTHS = 3;           // 3-month cycle structure
@@ -58,12 +76,14 @@ function hasArcDistributionDatePassed(dateStr) {
 
 function syncFilesEnabledVisibilityUI() {
   const showDisplay = FILES_ENABLED ? "" : "none";
-  // 1. Student proof upload controls
-  document.querySelectorAll("#checklist .doc-btn, #checklist .doc-status-badge").forEach((el) => {
-    el.style.display = showDisplay;
+  // 1. Student proof upload controls (retired on ARC task row; retained on non-ARC tasks when FILES_ENABLED)
+  document.querySelectorAll("#checklist .task-item-row").forEach((row) => {
+    const isArcRow = row.getAttribute("data-id") === "arc";
+    const rowDisplay = isArcRow ? "none" : showDisplay;
+    row.querySelectorAll(".doc-btn, .doc-status-badge").forEach((el) => {
+      el.style.display = rowDisplay;
+    });
   });
-  const urgentUploadArcBtn = document.getElementById("btn-urgent-upload-arc");
-  if (urgentUploadArcBtn) urgentUploadArcBtn.style.display = showDisplay;
   const taskDocInput = document.getElementById("task-doc-input");
   if (taskDocInput && !FILES_ENABLED) {
     taskDocInput.disabled = true;
@@ -86,9 +106,8 @@ function syncFilesEnabledVisibilityUI() {
   const mentorReportKpiCard = document.getElementById("kpi-mentor-report-status")?.closest(".kpi-card-box");
   if (mentorReportKpiCard) mentorReportKpiCard.style.display = showDisplay;
 
-  // 3. Admin file-proof review table, monthly report PDFs review screens, and report-warning buttons
+  // 3. Mentor monthly report PDFs review screens and report-warning buttons
   [
-    "admin-arc-card",
     "admin-reports-box",
     "btn-attention-reports",
     "doc-modal",
@@ -103,6 +122,26 @@ function syncFilesEnabledVisibilityUI() {
   if (adminFollowupBox) {
     adminFollowupBox.style.display = "block";
   }
+}
+
+let isAdminSettingsOpen = false;
+
+function syncAdminSettingsVisibility(scrollIntoView = false) {
+  const settingsBox = document.getElementById("admin-settings-box");
+  if (!settingsBox) return;
+  settingsBox.style.display = isAdminSettingsOpen ? "block" : "none";
+
+  document.querySelectorAll('[data-scroll-target="admin-settings-box"]').forEach((btn) => {
+    btn.classList.toggle("active", isAdminSettingsOpen);
+  });
+
+  if (isAdminSettingsOpen && scrollIntoView) {
+    settingsBox.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+}
+
+function isStudentArcReceived(checklistDoc) {
+  return Boolean(checklistDoc && checklistDoc.arc_received === true);
 }
 
 // Default semester month keys (YYYY-MM):
@@ -182,6 +221,8 @@ let adminAnnouncementsList = [];
 let activePeopleTab = "students"; // 'students' | 'mentors' | 'unassigned'
 let isPeopleRosterExpanded = false; // Default collapsed so 200+ student rows never clutter page load
 let adminDepartmentFilter = "all";  // 'all' or normalized department key
+let isPendingArcReceiptExpanded = false; // Default collapsed so 1,000 non-receiving rows never clutter page load
+let pendingArcReceiptDeptFilter = "all";  // 'all' or normalized department key
 let activeImportRole = "students";  // 'students' | 'mentors' (Default: 'students')
 let lastCsvImportSummary = null;
 let selectedRosterIds = new Set();
@@ -214,130 +255,42 @@ let activeChatUnsubscribe = null;
 let pendingUploadTaskId = null;
 
 // ============================================================
-// 2. DUAL-ENGINE PERSISTENCE + INDEXEDDB PERMANENT PDF VAULT
-// Prevents localStorage 5MB quota loss & Firestore 1MB doc drops
+// 2. CLOUD STORAGE FILE HELPERS (WITH READ-ONLY LEGACY DATAURL FALLBACK)
+// Avoids IndexedDB vault & 1 MiB Firestore document bloat
 // ============================================================
-const PDF_VAULT_DB_NAME = "ksu_compass_pdf_vault_v1";
-const PDF_VAULT_STORE = "pdfBlobs";
-let pdfVaultDbPromise = null;
+const MAX_TASK_PROOF_BYTES = 8 * 1024 * 1024;
+const MAX_REPORT_PDF_BYTES = 10 * 1024 * 1024;
 const activeBlobUrls = new Set();
+const resolvedStorageUrlCache = new Map();
 
-function openPdfVaultDb() {
-  if (pdfVaultDbPromise) return pdfVaultDbPromise;
-  pdfVaultDbPromise = new Promise((resolve) => {
-    if (typeof indexedDB === "undefined") {
-      resolve(null);
-      return;
-    }
-    try {
-      const req = indexedDB.open(PDF_VAULT_DB_NAME, 1);
-      req.onupgradeneeded = () => {
-        const idb = req.result;
-        if (!idb.objectStoreNames.contains(PDF_VAULT_STORE)) {
-          idb.createObjectStore(PDF_VAULT_STORE, { keyPath: "fileId" });
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-    } catch (_) {
-      resolve(null);
-    }
-  });
-  return pdfVaultDbPromise;
+function sanitizeStorageFileName(raw, fallback = "file") {
+  const cleaned = String(raw || "")
+    .replace(/[/\\]+/g, "_")
+    .replace(/[^a-zA-Z0-9._-]/g, "_")
+    .replace(/^\.+/, "");
+  return cleaned || fallback;
 }
 
-async function savePdfToVault(fileId, fileRecord) {
-  if (!FILES_ENABLED) return;
-  if (!fileId || !fileRecord?.dataUrl) return;
-  const idb = await openPdfVaultDb();
-  if (idb) {
-    await new Promise((resolve) => {
-      try {
-        const tx = idb.transaction(PDF_VAULT_STORE, "readwrite");
-        tx.objectStore(PDF_VAULT_STORE).put({ ...fileRecord, fileId });
-        tx.oncomplete = () => resolve(true);
-        tx.onerror = () => resolve(false);
-      } catch (_) {
-        resolve(false);
-      }
-    });
-  }
-  // Also sync individual file to Firestore `reportFiles` if under ~700KB (safe under Firestore 1 MiB limit)
-  if (String(fileRecord.dataUrl).length < 700000) {
-    try {
-      await setDoc(doc(db, "reportFiles", String(fileId)), {
-        fileId: String(fileId),
-        mentorId: fileRecord.mentorId || "",
-        month: fileRecord.month || "",
-        name: fileRecord.name || "Session.pdf",
-        type: fileRecord.type || "application/pdf",
-        size: fileRecord.size || 0,
-        uploadedAt: fileRecord.uploadedAt || new Date().toISOString(),
-        dataUrl: fileRecord.dataUrl
-      });
-    } catch (_) {}
-  }
+function hasStoredFile(entry) {
+  return Boolean(entry && (entry.storagePath || entry.dataUrl));
 }
 
-async function getPdfFromVault(fileId) {
-  if (!FILES_ENABLED || !fileId) return null;
-  const idb = await openPdfVaultDb();
-  if (idb) {
-    const found = await new Promise((resolve) => {
-      try {
-        const tx = idb.transaction(PDF_VAULT_STORE, "readonly");
-        const req = tx.objectStore(PDF_VAULT_STORE).get(String(fileId));
-        req.onsuccess = () => resolve(req.result || null);
-        req.onerror = () => resolve(null);
-      } catch (_) {
-        resolve(null);
-      }
-    });
-    if (found && found.dataUrl) return found;
+function resolveProofContentType(file) {
+  if (!file) return "";
+  const mime = String(file.type || "").trim().toLowerCase();
+  if (/^image\/(png|jpeg|jpg|webp|gif)$/.test(mime)) {
+    return mime === "image/jpg" ? "image/jpeg" : mime;
   }
-  try {
-    const snap = await getDoc(doc(db, "reportFiles", String(fileId)));
-    if (snap.exists() && snap.data()?.dataUrl) {
-      const cloudFile = snap.data();
-      await savePdfToVault(fileId, cloudFile);
-      return cloudFile;
-    }
-  } catch (_) {}
-  return null;
-}
-
-async function hydrateReportsWithVaultFiles(reportsArray) {
-  if (!Array.isArray(reportsArray)) return [];
-  if (!FILES_ENABLED) return reportsArray;
-  for (const rep of reportsArray) {
-    if (!Array.isArray(rep.files)) continue;
-    for (let i = 0; i < rep.files.length; i++) {
-      const f = rep.files[i];
-      if (!f) continue;
-      if (!f.fileId) {
-        f.fileId = `legacy_${rep._id || "rep"}_s${i + 1}`;
-      }
-      if (f.dataUrl) {
-        // Ensure legacy inline files are permanently backed up into IndexedDB vault
-        await savePdfToVault(f.fileId, {
-          fileId: f.fileId,
-          mentorId: rep.mentorId,
-          month: rep.month,
-          name: f.name,
-          type: f.type || "application/pdf",
-          size: f.size || 0,
-          uploadedAt: f.uploadedAt || rep.submittedAt || "",
-          dataUrl: f.dataUrl
-        });
-      } else {
-        const vaultRec = await getPdfFromVault(f.fileId);
-        if (vaultRec?.dataUrl) {
-          f.dataUrl = vaultRec.dataUrl;
-        }
-      }
-    }
+  if (mime === "application/pdf") {
+    return "application/pdf";
   }
-  return reportsArray;
+  const nameLower = String(file.name || "").trim().toLowerCase();
+  if (/\.png$/.test(nameLower)) return "image/png";
+  if (/\.jpe?g$/.test(nameLower)) return "image/jpeg";
+  if (/\.webp$/.test(nameLower)) return "image/webp";
+  if (/\.gif$/.test(nameLower)) return "image/gif";
+  if (/\.pdf$/.test(nameLower)) return "application/pdf";
+  return "";
 }
 
 function createSafePdfBlobUrl(dataUrl) {
@@ -363,6 +316,58 @@ function createSafePdfBlobUrl(dataUrl) {
   }
 }
 
+async function resolveFileObjectUrl(entry, fallbackMime = "application/pdf") {
+  if (!entry) return "";
+  if (entry.storagePath) {
+    const cached = resolvedStorageUrlCache.get(entry.storagePath);
+    if (cached) return cached;
+
+    const fileRef = storageRef(storage, entry.storagePath);
+    try {
+      const blob = await getBlob(fileRef);
+      const typedBlob =
+        blob.type || (!fallbackMime && !entry.contentType)
+          ? blob
+          : new Blob([blob], { type: entry.contentType || entry.fileType || fallbackMime });
+      const blobUrl = URL.createObjectURL(typedBlob);
+      activeBlobUrls.add(blobUrl);
+      resolvedStorageUrlCache.set(entry.storagePath, blobUrl);
+      return blobUrl;
+    } catch (blobErr) {
+      console.warn(
+        `[Storage] getBlob failed for ${entry.storagePath}, falling back to getDownloadURL:`,
+        blobErr?.code,
+        blobErr?.message
+      );
+      const downloadUrl = await getDownloadURL(fileRef);
+      resolvedStorageUrlCache.set(entry.storagePath, downloadUrl);
+      return downloadUrl;
+    }
+  }
+
+  // Read-only fallback for legacy Firestore dataUrl records
+  if (entry.dataUrl) {
+    const mimeLower = String(entry.contentType || entry.fileType || fallbackMime || "").toLowerCase();
+    if (mimeLower.includes("pdf") || String(entry.dataUrl).startsWith("data:application/pdf")) {
+      return createSafePdfBlobUrl(entry.dataUrl);
+    }
+    return entry.dataUrl;
+  }
+  return "";
+}
+
+function triggerDownloadFromUrl(url, fileName) {
+  if (!url || typeof document === "undefined") return;
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName || "download";
+  a.target = "_blank";
+  a.rel = "noopener";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
 function cleanMentorRefValue(val) {
   const s = String(val || "").trim();
   if (!s) return "";
@@ -371,6 +376,11 @@ function cleanMentorRefValue(val) {
     return "";
   }
   return lower;
+}
+
+function getDocMentorRef(docObj) {
+  if (!docObj || typeof docObj !== "object") return "";
+  return cleanMentorRefValue(docObj.mentorId ?? docObj.mentor_id);
 }
 
 // Strict Messaging Permission Matrix Evaluator (Frontend UI + API/Persistence Guard)
@@ -416,7 +426,7 @@ function isMessengerPairAuthorized(initiatorRole, initiatorId, recipientId, rost
     const stuDoc = rosterByKey.get(initKey);
     const isActiveSessionStudent = String(currentUserId || "").trim().toLowerCase() === initKey;
     const rawAssignedMentor = stuDoc
-      ? stuDoc.mentorId
+      ? getDocMentorRef(stuDoc)
       : isActiveSessionStudent
         ? currentStudentMentorId
         : "";
@@ -438,7 +448,7 @@ function isMessengerPairAuthorized(initiatorRole, initiatorId, recipientId, rost
     // Mentor <-> Assigned Student ONLY
     const targetDoc = rosterByKey.get(targetKey);
     if (!targetDoc || targetDoc.role !== "student") return false;
-    const stuMentorKey = cleanMentorRefValue(targetDoc.mentorId).toLowerCase();
+    const stuMentorKey = getDocMentorRef(targetDoc);
     return Boolean(stuMentorKey) && stuMentorKey === initKey;
   }
 
@@ -468,10 +478,25 @@ function isChatChannelAuthorizedForCurrentSession(channelId, rosterArrayOrMap = 
   return isMessengerPairAuthorized(currentRole, currentUserId, otherKey, rosterArrayOrMap);
 }
 
-function showSyncErrorToast(retryFn, customMessage = "") {
+function formatSyncErrorMessage(customMessage = "", err = null) {
+  if (customMessage) return customMessage;
+  const code = String(err?.code || "").trim();
+  if (code === "permission-denied") {
+    return t("syncErrorPermissionMsg", { code });
+  }
+  if (code === "failed-precondition") {
+    return t("syncErrorIndexMsg", { code });
+  }
+  if (code) {
+    return t("syncErrorWithCode", { code });
+  }
+  return t("syncErrorMessage");
+}
+
+function showSyncErrorToast(retryFn, customMessage = "", err = null) {
   showToast(
     t("syncErrorTitle"),
-    customMessage || t("syncErrorMessage"),
+    formatSyncErrorMessage(customMessage, err),
     "error",
     typeof retryFn === "function" ? { onRetry: retryFn } : {}
   );
@@ -494,12 +519,14 @@ async function dbGetDoc(colName, docId, options = {}) {
     }
     return cloudData;
   } catch (err) {
-    if (!options?.silent) {
+    console.error(`[Firestore] dbGetDoc(${colName}/${docId}) failed:`, err?.code, err?.message, err);
+    const showedToast = !options?.silent;
+    if (showedToast) {
       const retryFn = options?.onRetry || (() => dbGetDoc(colName, docId, options));
-      showSyncErrorToast(retryFn);
+      showSyncErrorToast(retryFn, "", err);
     }
     if (options?.rethrow) {
-      err._syncToastShown = true;
+      err._syncToastShown = showedToast;
       throw err;
     }
     return null;
@@ -524,17 +551,16 @@ async function dbGetAll(colName, options = {}) {
       results = results.filter((docItem) => isChatChannelAuthorizedForCurrentSession(docItem._id));
     }
 
-    if (colName === "monthlyReports") {
-      await hydrateReportsWithVaultFiles(results);
-    }
     return results;
   } catch (err) {
-    if (!options?.silent) {
+    console.error(`[Firestore] dbGetAll(${colName}) failed:`, err?.code, err?.message, err);
+    const showedToast = !options?.silent;
+    if (showedToast) {
       const retryFn = options?.onRetry || (() => dbGetAll(colName, options));
-      showSyncErrorToast(retryFn);
+      showSyncErrorToast(retryFn, "", err);
     }
     if (options?.rethrow) {
-      err._syncToastShown = true;
+      err._syncToastShown = showedToast;
       throw err;
     }
     return [];
@@ -544,14 +570,15 @@ async function dbGetAll(colName, options = {}) {
 async function dbQuery(colName, ...args) {
   let options = {};
   let constraints = args;
+  const lastArg = args.length > 0 ? args[args.length - 1] : null;
   if (
-    args.length > 0 &&
-    args[args.length - 1] &&
-    typeof args[args.length - 1] === "object" &&
-    !args[args.length - 1].type &&
-    ("onRetry" in args[args.length - 1] || "silent" in args[args.length - 1] || "rethrow" in args[args.length - 1])
+    lastArg &&
+    typeof lastArg === "object" &&
+    !Array.isArray(lastArg) &&
+    !lastArg.type &&
+    typeof lastArg._apply !== "function"
   ) {
-    options = args[args.length - 1];
+    options = lastArg;
     constraints = args.slice(0, -1);
   }
 
@@ -573,20 +600,20 @@ async function dbQuery(colName, ...args) {
     });
 
     if (colName === "chats") {
+      await hydrateMissingMentorChatPartners(results);
       results = results.filter((docItem) => isChatChannelAuthorizedForCurrentSession(docItem._id));
     }
 
-    if (colName === "monthlyReports") {
-      await hydrateReportsWithVaultFiles(results);
-    }
     return results;
   } catch (err) {
-    if (!options?.silent) {
+    console.error(`[Firestore] dbQuery(${colName}) failed:`, err?.code, err?.message, err);
+    const showedToast = !options?.silent;
+    if (showedToast) {
       const retryFn = options?.onRetry || (() => dbQuery(colName, ...args));
-      showSyncErrorToast(retryFn);
+      showSyncErrorToast(retryFn, "", err);
     }
     if (options?.rethrow) {
-      err._syncToastShown = true;
+      err._syncToastShown = showedToast;
       throw err;
     }
     return [];
@@ -609,24 +636,41 @@ async function loadScopedRosterDocsForCurrentUser(options = {}) {
       const meWithId = { ...meDoc, _id: myId };
       scopedRosterCache.set(myId, meWithId);
       docs.push(meWithId);
-      const mentorId = cleanMentorRefValue(meDoc.mentorId).toLowerCase();
-      if (mentorId) {
-        const mentorDoc = await dbGetDoc("roster", mentorId, options);
-        if (mentorDoc) {
-          const mentorWithId = { ...mentorDoc, _id: mentorId };
-          scopedRosterCache.set(mentorId, mentorWithId);
-          docs.push(mentorWithId);
-        }
+    }
+    let mentorId = getDocMentorRef(meDoc);
+    if (!mentorId) {
+      const chkDoc = await dbGetDoc("checklists", myId, {
+        ...options,
+        silent: true
+      }).catch(() => null);
+      mentorId = getDocMentorRef(chkDoc) || cleanMentorRefValue(currentStudentMentorId);
+    }
+    if (mentorId) {
+      const mentorDoc = await dbGetDoc("roster", mentorId, options);
+      if (mentorDoc) {
+        const mentorWithId = { ...mentorDoc, _id: mentorId };
+        scopedRosterCache.set(mentorId, mentorWithId);
+        docs.push(mentorWithId);
       }
     }
     return docs;
   }
 
   if (currentRole === "mentor") {
-    const [meDoc, assignedChecklists] = await Promise.all([
+    const [meDoc, camelChecklists, snakeChecklists] = await Promise.all([
       dbGetDoc("roster", myId, options),
-      dbQuery("checklists", where("mentorId", "==", myId), options)
+      dbQuery("checklists", where("mentorId", "==", myId), options),
+      dbQuery("checklists", where("mentor_id", "==", myId), {
+        ...options,
+        silent: true
+      }).catch(() => [])
     ]);
+    const assignedMap = new Map();
+    [...camelChecklists, ...snakeChecklists].forEach((c) => {
+      const cid = String(c?._id || "").trim().toLowerCase();
+      if (cid && !assignedMap.has(cid)) assignedMap.set(cid, c);
+    });
+    const assignedChecklists = Array.from(assignedMap.values());
     const docs = [];
     if (meDoc) {
       const meWithId = { ...meDoc, _id: myId };
@@ -642,11 +686,36 @@ async function loadScopedRosterDocsForCurrentUser(options = {}) {
     );
     const studentDocs = await Promise.all(
       studentIds.map(async (stuId) => {
-        const sDoc = await dbGetDoc("roster", stuId, options);
-        if (!sDoc) return null;
-        const sWithId = { ...sDoc, _id: stuId };
-        scopedRosterCache.set(stuId, sWithId);
-        return sWithId;
+        try {
+          const sDoc = await dbGetDoc("roster", stuId, {
+            ...options,
+            silent: true,
+            rethrow: true
+          });
+          if (!sDoc) return null;
+          const sWithId = { ...sDoc, _id: stuId };
+          scopedRosterCache.set(stuId, sWithId);
+          return sWithId;
+        } catch (err) {
+          console.warn(
+            `[Messenger] Fallback for mentee roster doc (${stuId}):`,
+            err?.code,
+            err?.message
+          );
+          const chkFallback = assignedChecklists.find(
+            (c) => String(c?._id || "").trim().toLowerCase() === stuId
+          );
+          if (!chkFallback) return null;
+          const fallbackDoc = {
+            _id: stuId,
+            id: stuId,
+            role: "student",
+            name: chkFallback.name || stuId,
+            mentorId: getDocMentorRef(chkFallback) || myId
+          };
+          scopedRosterCache.set(stuId, fallbackDoc);
+          return fallbackDoc;
+        }
       })
     );
     studentDocs.forEach((d) => {
@@ -658,6 +727,38 @@ async function loadScopedRosterDocsForCurrentUser(options = {}) {
   return [];
 }
 
+async function hydrateMissingMentorChatPartners(chatDocs) {
+  if (currentRole !== "mentor" || !Array.isArray(chatDocs) || chatDocs.length === 0) {
+    return chatDocs || [];
+  }
+  const myKey = getMyChatKey();
+  const missingKeys = Array.from(
+    new Set(
+      chatDocs
+        .flatMap((docItem) => {
+          const fromId = String(docItem._id || "").toLowerCase().split("__").filter(Boolean);
+          const fromParts = Array.isArray(docItem.participants)
+            ? docItem.participants.map((p) => String(p || "").trim().toLowerCase()).filter(Boolean)
+            : [];
+          return [...fromId, ...fromParts];
+        })
+        .filter((k) => k && k !== myKey && k !== "admin" && !scopedRosterCache.has(k))
+    )
+  );
+  if (missingKeys.length > 0) {
+    await Promise.all(
+      missingKeys.map((stuKey) =>
+        dbGetDoc("roster", stuKey, { silent: true })
+          .then((d) => {
+            if (d) scopedRosterCache.set(stuKey, { ...d, _id: stuKey });
+          })
+          .catch(() => null)
+      )
+    );
+  }
+  return chatDocs;
+}
+
 async function loadScopedChatsForCurrentUser(options = {}) {
   const myKey = getMyChatKey();
   if (!myKey || !currentRole) return [];
@@ -666,7 +767,15 @@ async function loadScopedChatsForCurrentUser(options = {}) {
   }
   if (currentRole === "student") {
     const stuDoc = scopedRosterCache.get(myKey);
-    const mentorId = cleanMentorRefValue(stuDoc?.mentorId || currentStudentMentorId).toLowerCase();
+    let mentorId =
+      getDocMentorRef(stuDoc) || cleanMentorRefValue(currentStudentMentorId);
+    if (!mentorId) {
+      const chkDoc = await dbGetDoc("checklists", myKey, {
+        ...options,
+        silent: true
+      }).catch(() => null);
+      mentorId = getDocMentorRef(chkDoc);
+    }
     if (!mentorId) return [];
     const channelId = getChatChannelId(myKey, mentorId);
     const chatDoc = await dbGetDoc("chats", channelId, options);
@@ -705,22 +814,6 @@ async function dbSetDoc(colName, docId, data, merge = true, options = {}) {
         cloudPayload = rest;
       }
     }
-    // Keep Firestore document under 1 MiB limit by stripping oversized inline dataUrls from metadata doc when backed up in vault
-    if (colName === "monthlyReports" && Array.isArray(data.files)) {
-      const approxLen = JSON.stringify(data).length;
-      if (approxLen > 750000) {
-        cloudPayload = {
-          ...data,
-          files: data.files.map((f) => ({
-            fileId: f.fileId,
-            name: f.name,
-            type: f.type || "application/pdf",
-            size: f.size || 0,
-            uploadedAt: f.uploadedAt || data.submittedAt || ""
-          }))
-        };
-      }
-    }
     if (typeof navigator !== "undefined" && navigator.onLine === false) {
       throw new Error("Network is offline.");
     }
@@ -734,11 +827,13 @@ async function dbSetDoc(colName, docId, data, merge = true, options = {}) {
     }
     return cloudPayload;
   } catch (err) {
-    if (!options?.silent) {
+    console.error(`[Firestore] dbSetDoc(${colName}/${docId}) failed:`, err?.code, err?.message, err);
+    const showedToast = !options?.silent;
+    if (showedToast) {
       const retryFn = options?.onRetry || (() => dbSetDoc(colName, docId, data, merge, options));
-      showSyncErrorToast(retryFn);
+      showSyncErrorToast(retryFn, "", err);
     }
-    err._syncToastShown = true;
+    err._syncToastShown = showedToast;
     throw err;
   }
 }
@@ -754,11 +849,13 @@ async function dbDeleteDoc(colName, docId, options = {}) {
       scopedRosterCache.delete(key.toLowerCase());
     }
   } catch (err) {
-    if (!options?.silent) {
+    console.error(`[Firestore] dbDeleteDoc(${colName}/${docId}) failed:`, err?.code, err?.message, err);
+    const showedToast = !options?.silent;
+    if (showedToast) {
       const retryFn = options?.onRetry || (() => dbDeleteDoc(colName, docId, options));
-      showSyncErrorToast(retryFn);
+      showSyncErrorToast(retryFn, "", err);
     }
-    err._syncToastShown = true;
+    err._syncToastShown = showedToast;
     throw err;
   }
 }
@@ -839,12 +936,6 @@ function getInitials(name) {
   return String(name || "KS").slice(0, 2).toUpperCase();
 }
 
-function getDefaultPasswordForId(id) {
-  const clean = String(id || "").trim().toLowerCase();
-  if (!clean) return "@ks";
-  return `${clean.slice(1)}@ks`;
-}
-
 function normalizeMentorIdValue(rawVal) {
   const trimmed = String(rawVal || "").trim();
   if (!trimmed) return "";
@@ -876,18 +967,6 @@ function isStudentUnassigned(student, activeMentorIdSet = getActiveMentorIdSet()
   const cleanId = normalizeMentorIdValue(student?.mentorId);
   if (!cleanId) return true;
   return !activeMentorIdSet.has(cleanId.toLowerCase());
-}
-
-function fileToDataUrl(file) {
-  if (!FILES_ENABLED) {
-    return Promise.reject(new Error("File uploads are disabled."));
-  }
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = (err) => reject(err);
-    reader.readAsDataURL(file);
-  });
 }
 
 // ============================================================
@@ -948,7 +1027,8 @@ async function loadPortalConfig(options = {}) {
     reportingAcademicYear,
     activeSemesterMonths: { ...adminActiveMonthsBySemester },
     arcWarning: stored?.arcWarning || { active: false, lastSentAt: "", lastRecipientCount: 0 },
-    mentorReportWarnings: stored?.mentorReportWarnings || {}
+    mentorReportWarnings: stored?.mentorReportWarnings || {},
+    updatedAt: typeof stored?.updatedAt === "string" ? stored.updatedAt : ""
   };
   return portalConfigCache;
 }
@@ -1271,9 +1351,12 @@ function getMentorAllSessionFiles(mentorId, reportsSource = adminReportsList) {
       perMonthCounter[mKey] += 1;
       allFiles.push({
         fileId: f.fileId || `legacy_${rep._id}_s${idx + 1}`,
-        name: f.name || `Session_${perMonthCounter[mKey]}.pdf`,
-        type: f.type || "application/pdf",
+        name: f.name || f.fileName || `Session_${perMonthCounter[mKey]}.pdf`,
+        fileName: f.fileName || f.name || `Session_${perMonthCounter[mKey]}.pdf`,
+        type: f.type || f.contentType || "application/pdf",
+        contentType: f.contentType || f.type || "application/pdf",
         size: f.size || 0,
+        storagePath: f.storagePath || "",
         dataUrl: f.dataUrl || "",
         uploadedAt: f.uploadedAt || rep.submittedAt || "",
         reportId: rep._id,
@@ -1432,6 +1515,7 @@ onLangChange(() => {
     loadStudentDashboard(currentUserId, currentUserName);
   }
   if (currentRole) {
+    syncUserLanguageSetting(getLang());
     renderUrgentAlertsBellDropdown();
     syncMessengerRoleChromeAndComposer(Boolean(activeChatRecipientId));
     const chatModal = document.getElementById("chat-modal");
@@ -1549,27 +1633,42 @@ function renderTopbarForRole(role) {
     const tagText = t("brandPortalTagAdmin");
     if (navPortalTag) navPortalTag.textContent = tagText;
     if (mobileRoleTagEl) mobileRoleTagEl.textContent = tagText;
-    const arcTargetId = FILES_ENABLED ? "admin-arc-card" : "admin-arc-followup-box";
     navCenterTabs.innerHTML = `
       <button type="button" class="nav-tab-btn active" data-scroll-target="stat-grid">${iconHome}<span>${escapeHtml(t("navOverview"))}</span></button>
       <button type="button" class="nav-tab-btn" data-scroll-target="admin-people-card">${iconUsers}<span>${escapeHtml(t("navPeople"))}</span></button>
-      <button type="button" class="nav-tab-btn" data-scroll-target="${arcTargetId}">${iconDoc}<span>${escapeHtml(t("navArcReviews"))}</span></button>
+      <button type="button" class="nav-tab-btn" data-scroll-target="admin-arc-followup-box">${iconDoc}<span>${escapeHtml(t("adminPendingArcReceiptTitle"))}</span></button>
       ${FILES_ENABLED ? `<button type="button" class="nav-tab-btn" data-scroll-target="admin-reports-box">${iconDoc}<span>${escapeHtml(t("navReports"))}</span></button>` : ""}
-      <button type="button" class="nav-tab-btn" data-scroll-target="admin-settings-box">${iconGear}<span>${escapeHtml(t("navSettings"))}</span></button>
+      <button type="button" class="nav-tab-btn" data-toggle-settings="true" data-scroll-target="admin-settings-box">${iconGear}<span>${escapeHtml(t("navSettings"))}</span></button>
     `;
     mobileItems = [
       { label: t("navOverview"), icon: iconHome, scrollTarget: "stat-grid", active: true },
       { label: t("navPeople"), icon: iconUsers, scrollTarget: "admin-people-card" },
-      { label: t("navArcReviews"), icon: iconDoc, scrollTarget: arcTargetId },
+      { label: t("adminPendingArcReceiptTitle"), icon: iconDoc, scrollTarget: "admin-arc-followup-box" },
       ...(FILES_ENABLED ? [{ label: t("navReports"), icon: iconDoc, scrollTarget: "admin-reports-box" }] : []),
-      { label: t("navSettings"), icon: iconGear, scrollTarget: "admin-settings-box" },
+      {
+        label: t("navSettings"),
+        icon: iconGear,
+        action: () => {
+          isAdminSettingsOpen = !isAdminSettingsOpen;
+          syncAdminSettingsVisibility(isAdminSettingsOpen);
+        }
+      },
       { label: t("navMessenger"), icon: iconMsg, action: () => openMessengerDrawer() }
     ];
   }
 
   navCenterTabs.querySelectorAll("[data-scroll-target]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      navCenterTabs.querySelectorAll(".nav-tab-btn").forEach((b) => b.classList.remove("active"));
+      if (btn.getAttribute("data-toggle-settings") === "true") {
+        isAdminSettingsOpen = !isAdminSettingsOpen;
+        syncAdminSettingsVisibility(isAdminSettingsOpen);
+        return;
+      }
+      navCenterTabs.querySelectorAll(".nav-tab-btn").forEach((b) => {
+        if (b.getAttribute("data-toggle-settings") !== "true") {
+          b.classList.remove("active");
+        }
+      });
       btn.classList.add("active");
       const targetId = btn.getAttribute("data-scroll-target");
       const targetEl = document.getElementById(targetId);
@@ -1638,10 +1737,19 @@ function showSection(section) {
   closeMobileNavDrawer();
 
   const nextRole = section === "login" ? null : section;
+  if (section !== "admin" || currentRole !== nextRole) {
+    isAdminSettingsOpen = false;
+    isPendingArcReceiptExpanded = false;
+    pendingArcReceiptDeptFilter = "all";
+  }
+  syncAdminSettingsVisibility(false);
+  syncPendingArcReceiptAccordionUI();
+
   if (section === "login" || currentRole !== nextRole) {
     activeChatRecipientId = null;
     activeChatRecipientName = "";
     cachedMessengerThreads = [];
+    stopMessengerSubscriptions();
   }
 
   if (section === "login") {
@@ -1649,16 +1757,22 @@ function showSection(section) {
     if (chatOverlay) chatOverlay.style.display = "none";
     const urgentModal = document.getElementById("urgent-system-alert-modal");
     if (urgentModal) urgentModal.style.display = "none";
-    const cpModal = document.getElementById("change-password-modal");
-    if (cpModal) cpModal.style.display = "none";
+    if (typeof closeChangePasswordModal === "function") {
+      closeChangePasswordModal(true);
+    } else {
+      const cpModal = document.getElementById("change-password-modal");
+      if (cpModal) cpModal.style.display = "none";
+    }
   }
 
   currentRole = nextRole;
   renderTopbarForRole(currentRole);
-  if (currentRole) {
-    if (currentRole === "student" || currentRole === "mentor") {
-      requestUrgentPushPermission(false);
-    }
+  syncPushPermissionBannerUI();
+  if (currentRole === "admin") {
+    syncAdminSettingsVisibility(false);
+    syncPendingArcReceiptAccordionUI();
+  }
+  if (currentRole === "admin") {
     setTimeout(() => {
       refreshBellNotifications(false);
     }, 60);
@@ -1667,23 +1781,29 @@ function showSection(section) {
 
 async function checkAndRenderPasswordReminderBanner(personId) {
   const bannerEl = document.getElementById("password-reminder-banner");
-  if (!bannerEl) return;
 
-  if (
-    !personId ||
-    (currentRole !== "student" && currentRole !== "mentor") ||
-    passwordBannerDismissedThisSession
-  ) {
-    bannerEl.style.display = "none";
+  if (!personId || (currentRole !== "student" && currentRole !== "mentor")) {
+    if (bannerEl) bannerEl.style.display = "none";
     return;
   }
 
   try {
     const snap = await getDoc(doc(db, "userSettings", String(personId).toLowerCase()));
-    const passwordChanged = snap.exists() && snap.data()?.passwordChanged === true;
-    bannerEl.style.display = passwordChanged ? "none" : "flex";
+    const data = snap.exists() ? snap.data() || {} : {};
+    if (data.mustChangePassword === true) {
+      if (bannerEl) bannerEl.style.display = "none";
+      openChangePasswordModal({ forced: true });
+      return;
+    }
+    const passwordChanged = data.passwordChanged === true;
+    if (bannerEl) {
+      bannerEl.style.display =
+        passwordChanged || passwordBannerDismissedThisSession ? "none" : "flex";
+    }
   } catch (_) {
-    bannerEl.style.display = "flex";
+    if (bannerEl) {
+      bannerEl.style.display = passwordBannerDismissedThisSession ? "none" : "flex";
+    }
   }
 }
 
@@ -1747,31 +1867,89 @@ document.getElementById("btn-banner-dismiss-password")?.addEventListener("click"
   if (bannerEl) bannerEl.style.display = "none";
 });
 
+let isUpdatingPassword = false;
+let isPasswordChangeForced = false;
+
+function resetChangePasswordModalFields() {
+  const formEl = document.getElementById("change-password-form");
+  const errEl = document.getElementById("cp-error");
+  if (formEl) formEl.reset();
+  if (errEl) errEl.textContent = "";
+  document.querySelectorAll("#change-password-modal .auth-password-toggle").forEach((toggleBtn) => {
+    const targetId = toggleBtn.getAttribute("data-target");
+    const inputEl = document.getElementById(targetId);
+    if (inputEl) inputEl.type = "password";
+    toggleBtn.textContent = t("showPassword");
+  });
+}
+
+function openChangePasswordModal({ forced = false } = {}) {
+  resetChangePasswordModalFields();
+  isPasswordChangeForced = Boolean(forced);
+  const modal = document.getElementById("change-password-modal");
+  const closeBtn = document.getElementById("change-password-modal-close");
+  const cancelBtn = document.getElementById("change-password-cancel-btn");
+  const forcedNotice = document.getElementById("cp-forced-notice");
+
+  if (closeBtn) closeBtn.style.display = isPasswordChangeForced ? "none" : "";
+  if (cancelBtn) cancelBtn.style.display = isPasswordChangeForced ? "none" : "";
+  if (forcedNotice) forcedNotice.style.display = isPasswordChangeForced ? "block" : "none";
+
+  if (modal) {
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    modal.style.display = "flex";
+  }
+  document.getElementById("cp-current-password")?.focus();
+}
+
+function closeChangePasswordModal(forceIgnoreBlocking = false) {
+  if (isPasswordChangeForced && !forceIgnoreBlocking) return;
+  isPasswordChangeForced = false;
+  const modal = document.getElementById("change-password-modal");
+  const closeBtn = document.getElementById("change-password-modal-close");
+  const cancelBtn = document.getElementById("change-password-cancel-btn");
+  const forcedNotice = document.getElementById("cp-forced-notice");
+  if (closeBtn) closeBtn.style.display = "";
+  if (cancelBtn) cancelBtn.style.display = "";
+  if (forcedNotice) forcedNotice.style.display = "none";
+  if (modal) modal.style.display = "none";
+}
+
 document.querySelectorAll(".change-password-trigger-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     closeMobileNavDrawer();
-    const formEl = document.getElementById("change-password-form");
-    const errEl = document.getElementById("cp-error");
-    if (formEl) formEl.reset();
-    if (errEl) errEl.textContent = "";
-    const modal = document.getElementById("change-password-modal");
-    if (modal) modal.style.display = "flex";
+    openChangePasswordModal({ forced: isPasswordChangeForced });
   });
 });
 
 ["change-password-modal-close", "change-password-cancel-btn"].forEach((id) => {
   document.getElementById(id)?.addEventListener("click", () => {
-    const modal = document.getElementById("change-password-modal");
-    if (modal) modal.style.display = "none";
+    closeChangePasswordModal(false);
   });
+});
+
+document.getElementById("change-password-modal")?.addEventListener("click", (e) => {
+  if (e.target?.id === "change-password-modal") {
+    closeChangePasswordModal(false);
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && isPasswordChangeForced) {
+    e.preventDefault();
+  }
 });
 
 document.getElementById("change-password-form")?.addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (isUpdatingPassword) return;
+
   const currentPw = (document.getElementById("cp-current-password")?.value || "").trim();
   const newPw = (document.getElementById("cp-new-password")?.value || "").trim();
   const confirmPw = (document.getElementById("cp-confirm-password")?.value || "").trim();
   const errEl = document.getElementById("cp-error");
+  const submitBtn = document.getElementById("cp-submit-btn");
   if (errEl) errEl.textContent = "";
 
   if (!currentPw || !newPw || !confirmPw) {
@@ -1797,36 +1975,65 @@ document.getElementById("change-password-form")?.addEventListener("submit", asyn
     return;
   }
 
+  isUpdatingPassword = true;
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = t("updatingPasswordBtn");
+  }
+
   try {
     const credential = EmailAuthProvider.credential(user.email, currentPw);
     await reauthenticateWithCredential(user, credential);
     await updatePassword(user, newPw);
 
-    if ((currentRole === "student" || currentRole === "mentor") && currentUserId) {
-      const uidKey = String(currentUserId).toLowerCase();
-      await dbSetDoc(
-        "userSettings",
-        uidKey,
-        {
-          passwordChanged: true,
-          updatedAt: new Date().toISOString()
-        },
-        true
-      );
+    const settingsDocId =
+      currentRole === "admin"
+        ? user.uid
+        : currentUserId
+        ? String(currentUserId).toLowerCase()
+        : "";
+    if (settingsDocId) {
+      try {
+        await dbSetDoc(
+          "userSettings",
+          settingsDocId,
+          {
+            mustChangePassword: false,
+            passwordChanged: true,
+            updatedAt: new Date().toISOString()
+          },
+          true
+        );
+      } catch (settingsErr) {
+        console.warn("[Change Password] userSettings sync skipped:", settingsErr?.code || settingsErr);
+      }
     }
 
     const bannerEl = document.getElementById("password-reminder-banner");
     if (bannerEl) bannerEl.style.display = "none";
-    const modal = document.getElementById("change-password-modal");
-    if (modal) modal.style.display = "none";
-    document.getElementById("change-password-form")?.reset();
+    closeChangePasswordModal(true);
+    resetChangePasswordModalFields();
     showToast(t("toastPasswordUpdatedTitle"), t("toastPasswordUpdatedMsg"), "success");
   } catch (err) {
+    const code = err?.code || "";
     if (errEl) {
-      errEl.textContent =
-        err?.code === "auth/wrong-password" || err?.code === "auth/invalid-credential"
-          ? t("errCurrentPasswordIncorrect")
-          : t("errCouldNotUpdatePassword");
+      if (code === "auth/wrong-password" || code === "auth/invalid-credential") {
+        errEl.textContent = t("errCurrentPasswordIncorrect");
+      } else if (code === "auth/weak-password") {
+        errEl.textContent = t("errWeakPasswordAuth");
+      } else if (code === "auth/too-many-requests") {
+        errEl.textContent = t("errTooManyRequests");
+      } else if (code === "auth/network-request-failed") {
+        errEl.textContent = t("errNetworkPasswordUpdate");
+      } else {
+        errEl.textContent = t("errCouldNotUpdatePassword");
+      }
+    }
+  } finally {
+    isUpdatingPassword = false;
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = t("updatePasswordBtn");
     }
   }
 });
@@ -1844,6 +2051,28 @@ try {
     if (document.getElementById("mentor-save-id")) document.getElementById("mentor-save-id").checked = true;
   }
 } catch (e) {}
+
+// Map Auth & Firestore errors consistently across ID and Admin login flows
+function mapLoginErrorMessage(err, fallbackKey = "errAdminSignInFailed") {
+  const code = err?.code || "";
+  if (
+    code === "auth/invalid-credential" ||
+    code === "auth/wrong-password" ||
+    code === "auth/user-not-found"
+  ) {
+    return t(fallbackKey === "errIncorrectIdOrPassword" ? "errIncorrectIdOrPassword" : "errIncorrectEmailOrPassword");
+  }
+  if (code === "auth/too-many-requests") {
+    return t("errTooManyRequests");
+  }
+  if (code === "permission-denied" || code === "firestore/permission-denied") {
+    return t("errFirestorePermissionDenied");
+  }
+  if (code === "unavailable" || code === "firestore/unavailable") {
+    return t("errNetworkUnavailable");
+  }
+  return t(fallbackKey);
+}
 
 // Student & Mentor Login Handler
 async function handleIdLogin(role) {
@@ -1870,8 +2099,6 @@ async function handleIdLogin(role) {
   } catch (e) {}
 
   const email = `${personId}@ksu.local`;
-  const initialPassword = getDefaultPasswordForId(personId);
-  let wasJustCreated = false;
   isLoginInProgress = true;
 
   try {
@@ -1881,47 +2108,37 @@ async function handleIdLogin(role) {
       const code = signInErr?.code || "";
       if (code === "auth/too-many-requests") {
         if (errEl) errEl.textContent = t("errTooManyRequests");
-        return;
-      }
-      if (
-        (code === "auth/user-not-found" || code === "auth/invalid-credential") &&
-        password === initialPassword
-      ) {
-        try {
-          await createUserWithEmailAndPassword(auth, email, password);
-          wasJustCreated = true;
-        } catch (createErr) {
-          // Treat auth/email-already-in-use or any creation failure as wrong password
-          if (errEl) errEl.textContent = t("errIncorrectIdOrPassword");
-          return;
-        }
+      } else if (code === "auth/network-request-failed") {
+        if (errEl) errEl.textContent = t("errNetworkUnavailable");
       } else {
         if (errEl) errEl.textContent = t("errIncorrectIdOrPassword");
-        return;
       }
+      return;
     }
 
     // Immediately verify roster/{personId} and role match in Firestore
     let rosterEntry = null;
+    let rosterLookupErr = null;
     try {
       const rosterSnap = await getDoc(doc(db, "roster", personId));
       if (rosterSnap.exists()) {
         rosterEntry = rosterSnap.data();
       }
-    } catch (_) {
+    } catch (err) {
+      console.error("[Portal Login] roster lookup failed:", err?.code, err?.message, err);
+      rosterLookupErr = err;
       rosterEntry = null;
     }
 
-    if (!rosterEntry || rosterEntry.role !== role) {
-      if (wasJustCreated && auth.currentUser) {
-        try {
-          await deleteUser(auth.currentUser);
-        } catch (_) {}
-      }
+    if (rosterLookupErr || !rosterEntry || rosterEntry.role !== role) {
       try {
         await signOut(auth);
       } catch (_) {}
-      if (errEl) errEl.textContent = t("errIncorrectIdOrPassword");
+      if (errEl) {
+        errEl.textContent = rosterLookupErr
+          ? mapLoginErrorMessage(rosterLookupErr, "errIncorrectIdOrPassword")
+          : t("errIncorrectIdOrPassword");
+      }
       return;
     }
 
@@ -1946,6 +2163,8 @@ async function handleIdLogin(role) {
         checkAndRenderPasswordReminderBanner(personId)
       ]);
     }
+    await startMessengerThreadsSubscription();
+    syncSessionNotificationsAndLang();
   } finally {
     isLoginInProgress = false;
   }
@@ -1998,27 +2217,43 @@ document.getElementById("admin-login-btn")?.addEventListener("click", async (e) 
 
     showSection("admin");
     await loadAdminDashboard();
+    await startMessengerThreadsSubscription();
+    syncSessionNotificationsAndLang();
     showToast(t("toastWelcomeBackTitle"), t("toastAdminSignedInMsg"), "success");
   } catch (err) {
+    console.error("[Admin Login] sign-in failed:", err?.code, err?.message, err);
+    if (!currentRole) {
+      try {
+        await signOut(auth);
+      } catch (_) {}
+    }
     if (errEl) {
-      errEl.textContent =
-        err?.code === "auth/invalid-credential" || err?.code === "auth/wrong-password" || err?.code === "auth/user-not-found"
-          ? t("errIncorrectEmailOrPassword")
-          : err?.code === "auth/too-many-requests"
-            ? t("errTooManyRequests")
-            : t("errAdminSignInFailed");
+      errEl.textContent = mapLoginErrorMessage(err, "errAdminSignInFailed");
     }
   } finally {
     isLoginInProgress = false;
   }
 });
 
+function syncSessionNotificationsAndLang() {
+  void Promise.allSettled([syncUserLanguageSetting(), requestUrgentPushPermission(false)]);
+}
+
 function clearAllCachedUserData() {
+  isAdminSettingsOpen = false;
+  syncAdminSettingsVisibility(false);
+  isPendingArcReceiptExpanded = false;
+  pendingArcReceiptDeptFilter = "all";
+  syncPendingArcReceiptAccordionUI();
+  mobileAlertsBannerDismissed = false;
   currentRole = null;
+  syncPushPermissionBannerUI();
   currentUserId = null;
   currentUserName = "";
   currentStudentMentorId = null;
   passwordBannerDismissedThisSession = false;
+  if (typeof closeChangePasswordModal === "function") closeChangePasswordModal(true);
+  if (typeof closeCredentialsResultModal === "function") closeCredentialsResultModal();
   scopedRosterCache.clear();
   acknowledgedUrgentIdsInMemory.clear();
   pushedUrgentIdsInMemory.clear();
@@ -2031,10 +2266,21 @@ function clearAllCachedUserData() {
   cachedMessengerThreads = [];
   activeChatRecipientId = null;
   activeChatRecipientName = "";
-  if (activeChatUnsubscribe) {
-    activeChatUnsubscribe();
-    activeChatUnsubscribe = null;
+  stopMessengerSubscriptions();
+  if (fcmOnMessageUnsubscribe) {
+    try {
+      fcmOnMessageUnsubscribe();
+    } catch (_) {}
+    fcmOnMessageUnsubscribe = null;
   }
+  activeBlobUrls.forEach((url) => {
+    try {
+      URL.revokeObjectURL(url);
+    } catch (_) {}
+  });
+  activeBlobUrls.clear();
+  resolvedStorageUrlCache.clear();
+  lastSyncedConfigUpdatedAt = null;
   const pwBanner = document.getElementById("password-reminder-banner");
   if (pwBanner) pwBanner.style.display = "none";
   const stuPrompt = document.getElementById("student-arc-pickup-prompt");
@@ -2107,8 +2353,11 @@ onAuthStateChanged(auth, async (user) => {
           checkAndRenderPasswordReminderBanner(personId)
         ]);
       }
+      await startMessengerThreadsSubscription();
+      syncSessionNotificationsAndLang();
       return;
-    } catch (_) {
+    } catch (err) {
+      console.error("[Auth Restore] KSU session restore failed:", err?.code, err?.message, err);
       clearAllCachedUserData();
       try {
         await signOut(auth);
@@ -2135,8 +2384,11 @@ onAuthStateChanged(auth, async (user) => {
 
       showSection("admin");
       await loadAdminDashboard();
+      await startMessengerThreadsSubscription();
+      syncSessionNotificationsAndLang();
       return;
-    } catch (_) {
+    } catch (err) {
+      console.error("[Auth Restore] Admin session restore failed:", err?.code, err?.message, err);
       clearAllCachedUserData();
       try {
         await signOut(auth);
@@ -2162,9 +2414,7 @@ async function loadStudentDashboard(studentId, studentName) {
   ]);
 
   const safeRoster = rosterData || {};
-  const studentMentorId = normalizeMentorIdValue(
-    checklistDoc?.mentorId !== undefined ? checklistDoc.mentorId : safeRoster.mentorId
-  );
+  const studentMentorId = getDocMentorRef(checklistDoc) || getDocMentorRef(safeRoster);
   let checklistExists = Boolean(checklistDoc);
   const checklistData = checklistDoc || {
     name: studentName,
@@ -2173,30 +2423,42 @@ async function loadStudentDashboard(studentId, studentName) {
     tasks: {},
     taskDocs: {},
     arcStatus: null,
-    arcReportedAt: null
+    arcReportedAt: null,
+    arc_received: false,
+    arcReceivedAt: null
   };
 
   const tasks = { ...(checklistData.tasks || {}) };
   const taskDocs = checklistData.taskDocs || {};
-  let currentArcStatus =
-    checklistData.arcStatus === "received" || checklistData.arcStatus === "not_received"
-      ? checklistData.arcStatus
-      : tasks.arc
-      ? "received"
-      : null;
+  let currentArcReceived = Boolean(checklistData.arc_received === true);
+  let currentArcReceivedAt = checklistData.arcReceivedAt || null;
+  let currentArcStatus = currentArcReceived
+    ? "received"
+    : checklistData.arcStatus === "received" || checklistData.arcStatus === "not_received"
+    ? checklistData.arcStatus
+    : null;
   let currentArcReportedAt = checklistData.arcReportedAt || null;
-  if (currentArcStatus === "received") {
+  if (currentArcReceived) {
     tasks.arc = true;
   }
 
-  // Strictly writes only allowlisted keys on student update: ['tasks', 'arcStatus', 'arcReportedAt', 'updatedAt']
-  const persistStudentChecklistUpdate = async (nextTasks, nextArcStatus, nextArcReportedAt, onRetry) => {
+  // Strictly writes only allowlisted keys on student update: ['tasks', 'arcStatus', 'arcReportedAt', 'arc_received', 'arcReceivedAt', 'updatedAt']
+  const persistStudentChecklistUpdate = async (
+    nextTasks,
+    nextArcStatus,
+    nextArcReportedAt,
+    nextArcReceived,
+    nextArcReceivedAt,
+    onRetry
+  ) => {
     const nowIso = new Date().toISOString();
     const payload = checklistExists
       ? {
           tasks: nextTasks,
           arcStatus: nextArcStatus,
           arcReportedAt: nextArcReportedAt,
+          arc_received: Boolean(nextArcReceived),
+          arcReceivedAt: nextArcReceived ? nextArcReceivedAt || nowIso : null,
           updatedAt: nowIso
         }
       : {
@@ -2206,6 +2468,8 @@ async function loadStudentDashboard(studentId, studentName) {
           tasks: nextTasks,
           arcStatus: nextArcStatus,
           arcReportedAt: nextArcReportedAt,
+          arc_received: Boolean(nextArcReceived),
+          arcReceivedAt: nextArcReceived ? nextArcReceivedAt || nowIso : null,
           createdAt: nowIso,
           updatedAt: nowIso
         };
@@ -2222,6 +2486,82 @@ async function loadStudentDashboard(studentId, studentName) {
     arcRow.classList.toggle("completed", isArcDone);
   };
 
+  const syncArcReceiptUI = () => {
+    const receiptBox = document.getElementById("student-arc-receipt-box");
+    const receiptCb = document.getElementById("student-arc-received-cb");
+    const receiptMeta = document.getElementById("student-arc-received-meta");
+    if (receiptCb) receiptCb.checked = currentArcReceived;
+    if (receiptBox) receiptBox.classList.toggle("is-received", currentArcReceived);
+    if (receiptMeta) {
+      receiptMeta.className = `arc-receipt-status-pill ${currentArcReceived ? "received" : "pending"}`;
+      if (currentArcReceived) {
+        const shortDate = currentArcReceivedAt ? String(currentArcReceivedAt).slice(0, 10) : "";
+        receiptMeta.textContent = shortDate
+          ? t("arcReceiptStatusConfirmedOn", { date: shortDate })
+          : t("arcReceiptStatusReceived");
+      } else {
+        receiptMeta.textContent = t("arcReceiptStatusNotReceived");
+      }
+    }
+  };
+
+  syncArcReceiptUI();
+  const arcReceiptCbEl = document.getElementById("student-arc-received-cb");
+  if (arcReceiptCbEl) {
+    arcReceiptCbEl.onchange = async () => {
+      const desiredReceived = arcReceiptCbEl.checked;
+      const prevReceived = currentArcReceived;
+      const prevReceivedAt = currentArcReceivedAt;
+      arcReceiptCbEl.checked = prevReceived;
+
+      const performReceiptToggle = async () => {
+        const nowIso = new Date().toISOString();
+        const nextReceivedAt = desiredReceived ? nowIso : null;
+        const nextArcStatus = desiredReceived ? "received" : null;
+        const nextArcReportedAt = desiredReceived ? nowIso : null;
+        const nextTasks = desiredReceived ? { ...tasks, arc: true } : { ...tasks };
+        try {
+          await persistStudentChecklistUpdate(
+            nextTasks,
+            nextArcStatus,
+            nextArcReportedAt,
+            desiredReceived,
+            nextReceivedAt,
+            performReceiptToggle
+          );
+          if (desiredReceived) tasks.arc = true;
+          currentArcReceived = desiredReceived;
+          currentArcReceivedAt = nextReceivedAt;
+          currentArcStatus = nextArcStatus;
+          currentArcReportedAt = nextArcReportedAt;
+          syncArcReceiptUI();
+          syncArcCheckboxRowDOM();
+          updateStudentProgressUI(tasks);
+          renderStudentArcDeadlineAndBanner(
+            tasks,
+            taskDocs,
+            portalConfigCache || portalConfig,
+            currentArcReceived
+          );
+          renderStudentArcPickupPrompt();
+          filterStudentTasks();
+          showToast(
+            desiredReceived ? t("toastArcReceivedSavedTitle") : t("toastArcReceiptClearedTitle"),
+            desiredReceived ? t("toastArcReceivedSavedMsg") : t("toastArcReceiptClearedMsg"),
+            desiredReceived ? "success" : "info"
+          );
+        } catch (_) {
+          arcReceiptCbEl.checked = prevReceived;
+          currentArcReceived = prevReceived;
+          currentArcReceivedAt = prevReceivedAt;
+          syncArcReceiptUI();
+        }
+      };
+
+      await performReceiptToggle();
+    };
+  }
+
   const renderStudentArcPickupPrompt = () => {
     const promptBox = document.getElementById("student-arc-pickup-prompt");
     if (!promptBox) return;
@@ -2229,8 +2569,8 @@ async function loadStudentDashboard(studentId, studentName) {
     const activeConfig = portalConfigCache || portalConfig;
     const distDatePassed = hasArcDistributionDatePassed(activeConfig?.arcDistributionDate);
 
-    // Hidden if arcDistributionDate is not set, has not passed, or student already received ARC
-    if (!distDatePassed || currentArcStatus === "received") {
+    // Hidden if arcDistributionDate is not set, has not passed, or student already received ARC card
+    if (!distDatePassed || currentArcReceived || currentArcStatus === "received") {
       promptBox.style.display = "none";
       promptBox.innerHTML = "";
       return;
@@ -2291,13 +2631,28 @@ async function loadStudentDashboard(studentId, studentName) {
       const nowIso = new Date().toISOString();
       const nextTasks = { ...tasks, arc: true };
       try {
-        await persistStudentChecklistUpdate(nextTasks, "received", nowIso, handleMarkArcReceived);
+        await persistStudentChecklistUpdate(
+          nextTasks,
+          "received",
+          nowIso,
+          true,
+          nowIso,
+          handleMarkArcReceived
+        );
         tasks.arc = true;
+        currentArcReceived = true;
+        currentArcReceivedAt = nowIso;
         currentArcStatus = "received";
         currentArcReportedAt = nowIso;
+        syncArcReceiptUI();
         syncArcCheckboxRowDOM();
         updateStudentProgressUI(tasks);
-        renderStudentArcDeadlineAndBanner(tasks, taskDocs, portalConfigCache || portalConfig);
+        renderStudentArcDeadlineAndBanner(
+          tasks,
+          taskDocs,
+          portalConfigCache || portalConfig,
+          currentArcReceived
+        );
         renderStudentArcPickupPrompt();
         filterStudentTasks();
       } catch (_) {}
@@ -2305,15 +2660,29 @@ async function loadStudentDashboard(studentId, studentName) {
 
     const handleMarkArcNotReceived = async () => {
       const nowIso = new Date().toISOString();
-      const nextTasks = { ...tasks, arc: false };
+      const nextTasks = { ...tasks };
       try {
-        await persistStudentChecklistUpdate(nextTasks, "not_received", nowIso, handleMarkArcNotReceived);
-        tasks.arc = false;
+        await persistStudentChecklistUpdate(
+          nextTasks,
+          "not_received",
+          nowIso,
+          false,
+          null,
+          handleMarkArcNotReceived
+        );
+        currentArcReceived = false;
+        currentArcReceivedAt = null;
         currentArcStatus = "not_received";
         currentArcReportedAt = nowIso;
+        syncArcReceiptUI();
         syncArcCheckboxRowDOM();
         updateStudentProgressUI(tasks);
-        renderStudentArcDeadlineAndBanner(tasks, taskDocs, portalConfigCache || portalConfig);
+        renderStudentArcDeadlineAndBanner(
+          tasks,
+          taskDocs,
+          portalConfigCache || portalConfig,
+          currentArcReceived
+        );
         renderStudentArcPickupPrompt();
         filterStudentTasks();
       } catch (_) {}
@@ -2347,28 +2716,25 @@ async function loadStudentDashboard(studentId, studentName) {
 
         const performTaskToggle = async () => {
           const nextTasks = { ...tasks, [taskId]: desiredChecked };
-          let nextArcStatus = currentArcStatus;
-          let nextArcReportedAt = currentArcReportedAt;
-          if (taskId === "arc") {
-            if (!desiredChecked) {
-              // If a student unticks the ARC checkbox, reset arcStatus to null
-              nextArcStatus = null;
-              nextArcReportedAt = null;
-            } else {
-              // Keep arcStatus consistent with the ARC checkbox
-              nextArcStatus = "received";
-              nextArcReportedAt = new Date().toISOString();
-            }
-          }
           try {
-            await persistStudentChecklistUpdate(nextTasks, nextArcStatus, nextArcReportedAt, performTaskToggle);
+            await persistStudentChecklistUpdate(
+              nextTasks,
+              currentArcStatus,
+              currentArcReportedAt,
+              currentArcReceived,
+              currentArcReceivedAt,
+              performTaskToggle
+            );
             tasks[taskId] = desiredChecked;
-            currentArcStatus = nextArcStatus;
-            currentArcReportedAt = nextArcReportedAt;
             cb.checked = desiredChecked;
             row.classList.toggle("completed", desiredChecked);
             updateStudentProgressUI(tasks);
-            renderStudentArcDeadlineAndBanner(tasks, taskDocs, portalConfigCache || portalConfig);
+            renderStudentArcDeadlineAndBanner(
+              tasks,
+              taskDocs,
+              portalConfigCache || portalConfig,
+              currentArcReceived
+            );
             renderStudentArcPickupPrompt();
             filterStudentTasks();
           } catch (_) {
@@ -2383,16 +2749,30 @@ async function loadStudentDashboard(studentId, studentName) {
 
     row.classList.toggle("completed", isDone);
 
+    // Manual ARC proof upload/review workflow is retired; retain proof upload on non-ARC tasks when FILES_ENABLED
+    if (taskId === "arc") {
+      if (statusBadge) {
+        statusBadge.style.display = "none";
+        statusBadge.textContent = "";
+      }
+      if (docBtn) {
+        docBtn.style.display = "none";
+      }
+      return;
+    }
+
     const docInfo = taskDocs[taskId];
     if (statusBadge) {
       if (FILES_ENABLED && docInfo && docInfo.status) {
         const st = docInfo.status; // 'pending' | 'approved' | 'rejected'
+        statusBadge.style.display = "";
         statusBadge.className = `doc-status-badge status-pill-badge ${st}`;
         statusBadge.textContent =
           st === "approved" ? `✓ ${t("statusApproved")}` :
           st === "rejected" ? `✕ ${t("statusRejected")}` :
           `• ${t("statusPending")}`;
       } else {
+        statusBadge.style.display = "";
         statusBadge.className = "doc-status-badge";
         statusBadge.textContent = "";
       }
@@ -2403,14 +2783,14 @@ async function loadStudentDashboard(studentId, studentName) {
         docBtn.style.display = "none";
       } else {
         docBtn.style.display = "";
-        if (docInfo && docInfo.dataUrl) {
+        if (hasStoredFile(docInfo)) {
           docBtn.textContent = `👁️ ${t("btnViewProof")}`;
         } else {
-          docBtn.textContent = taskId === "arc" ? `⇪ ${t("btnUploadProof")}` : `⇪ ${t("btnAddProof")}`;
+          docBtn.textContent = `⇪ ${t("btnAddProof")}`;
         }
         docBtn.onclick = () => {
           if (!FILES_ENABLED) return;
-          if (docInfo && docInfo.dataUrl) {
+          if (hasStoredFile(docInfo)) {
             openDocumentModal({
               studentId,
               studentName,
@@ -2428,12 +2808,12 @@ async function loadStudentDashboard(studentId, studentName) {
   });
 
   updateStudentProgressUI(tasks);
-  renderStudentArcDeadlineAndBanner(tasks, taskDocs, portalConfig);
+  renderStudentArcDeadlineAndBanner(tasks, taskDocs, portalConfig, currentArcReceived);
   renderStudentArcPickupPrompt();
   filterStudentTasks();
 
   // Load Assigned Mentor Info (Verify mentor actually exists in active roster)
-  const candidateMentorId = normalizeMentorIdValue(safeRoster.mentorId);
+  const candidateMentorId = getDocMentorRef(safeRoster) || studentMentorId;
   const mentorDoc = candidateMentorId
     ? await dbGetDoc("roster", candidateMentorId)
     : null;
@@ -2471,7 +2851,7 @@ async function loadStudentDashboard(studentId, studentName) {
   await refreshMessengerUnreadBadges(false);
 }
 
-function renderStudentArcDeadlineAndBanner(tasks, taskDocs, config) {
+function renderStudentArcDeadlineAndBanner(tasks, taskDocs, config, arcReceivedOverride) {
   const bannerEl = document.getElementById("student-arc-urgent-banner");
   const bannerTextEl = document.getElementById("student-arc-urgent-text");
   const bannerSubEl = document.getElementById("student-arc-urgent-sub");
@@ -2484,20 +2864,16 @@ function renderStudentArcDeadlineAndBanner(tasks, taskDocs, config) {
   }
 
   const info = computeArcDeadlineInfo(config?.arcDeadline, config?.arcCustomMessage);
-  const arcDoc = taskDocs?.arc || null;
-  const isArcApproved = arcDoc?.status === "approved";
-  const isArcPendingReview = Boolean(arcDoc && arcDoc.dataUrl && arcDoc.status === "pending");
-  const isArcCheckedWithoutRejection = Boolean(tasks?.arc) && arcDoc?.status !== "rejected";
-  const hasSubmittedArc = isArcApproved || isArcPendingReview || isArcCheckedWithoutRejection;
+  const domReceiptChecked = Boolean(document.getElementById("student-arc-received-cb")?.checked);
+  const hasReceivedArc =
+    arcReceivedOverride !== undefined ? Boolean(arcReceivedOverride) : domReceiptChecked;
+  const isArcTaskCompleted = hasReceivedArc || Boolean(tasks?.arc);
 
   // 1. Update ARC Checklist Dynamic Deadline Pill
   if (deadlineBadgeEl) {
-    if (isArcApproved) {
+    if (hasReceivedArc) {
       deadlineBadgeEl.className = "arc-deadline-pill completed";
       deadlineBadgeEl.textContent = t("arcPillApproved", { due: info.formattedDue });
-    } else if (isArcPendingReview) {
-      deadlineBadgeEl.className = "arc-deadline-pill";
-      deadlineBadgeEl.textContent = t("arcPillUnderReview", { due: info.formattedDue });
     } else {
       const isUrgent = info.isOverdue || info.daysRemaining <= 7;
       deadlineBadgeEl.className = `arc-deadline-pill${isUrgent ? " urgent" : ""}`;
@@ -2511,7 +2887,7 @@ function renderStudentArcDeadlineAndBanner(tasks, taskDocs, config) {
 
   // 2. Update Student-Facing Personalized Urgent Banner (No aggregate statistics exposed)
   if (bannerEl) {
-    if (hasSubmittedArc) {
+    if (isArcTaskCompleted) {
       bannerEl.style.display = "none";
     } else {
       bannerEl.style.display = "flex";
@@ -2533,12 +2909,6 @@ function renderStudentArcDeadlineAndBanner(tasks, taskDocs, config) {
     }
   }
 }
-
-document.getElementById("btn-urgent-upload-arc")?.addEventListener("click", () => {
-  if (!FILES_ENABLED || currentRole !== "student") return;
-  pendingUploadTaskId = "arc";
-  document.getElementById("task-doc-input")?.click();
-});
 
 function updateStudentProgressUI(tasks) {
   const total = CORE_TASKS.length;
@@ -2587,15 +2957,38 @@ document.getElementById("task-doc-input")?.addEventListener("change", async (e) 
   e.target.value = "";
   if (!file || !pendingUploadTaskId || !currentUserId) return;
 
-  if (file.size > 8 * 1024 * 1024) {
-    showToast(t("toastFileTooLargeTitle"), t("toastFileTooLargeMsg"), "error");
+  if (file.size > MAX_TASK_PROOF_BYTES) {
+    showToast(t("toastFileTooLargeTitle"), t("proofMax8MbMsg"), "error");
     return;
   }
 
+  const contentType = resolveProofContentType(file);
+  if (!contentType) {
+    showToast(t("uploadError"), t("unsupportedProofFileType"), "error");
+    return;
+  }
+
+  const taskId = pendingUploadTaskId;
+  pendingUploadTaskId = null;
+
   try {
-    const dataUrl = await fileToDataUrl(file);
-    const taskId = pendingUploadTaskId;
-    pendingUploadTaskId = null;
+    const studentKey = String(currentUserId || "").trim().toLowerCase();
+    const safeTaskSegment = sanitizeStorageFileName(taskId, "task");
+    const extFallback = contentType === "application/pdf" ? "pdf" : contentType.split("/")[1] || "bin";
+    const safeFileName = sanitizeStorageFileName(file.name, `${safeTaskSegment}.${extFallback}`);
+    const storagePath = `taskProofs/${studentKey}/${safeTaskSegment}/${Date.now()}_${safeFileName}`;
+
+    try {
+      await uploadBytes(storageRef(storage, storagePath), file, { contentType });
+    } catch (uploadErr) {
+      console.error("[Storage] student proof upload failed:", uploadErr?.code, uploadErr?.message, uploadErr);
+      showToast(
+        t("uploadError"),
+        t("fileUploadToStorageFailed", { code: uploadErr?.code || uploadErr?.message || "unknown" }),
+        "error"
+      );
+      return;
+    }
 
     const performProofUpload = async () => {
       const [rosterDoc, existingDoc] = await Promise.all([
@@ -2615,8 +3008,10 @@ document.getElementById("task-doc-input")?.addEventListener("change", async (e) 
 
       taskDocs[taskId] = {
         fileName: file.name,
-        fileType: file.type || "application/octet-stream",
-        dataUrl,
+        fileType: contentType,
+        contentType,
+        size: file.size || 0,
+        storagePath,
         status: "pending",
         note: "",
         targetReviewer: taskId === "arc" ? "admin" : "mentor",
@@ -2899,7 +3294,8 @@ async function loadMentorDashboard(mentorId, mentorName) {
           const isReviewed = agg.status === "reviewed";
           const fileRowsHtml = agg.files
             .map((f, idx) => {
-              const viewAttr = f.dataUrl ? `data-mentor-view-pdf="${escapeHtml(f.fileId)}"` : "disabled";
+              const canOpen = hasStoredFile(f);
+              const viewAttr = canOpen ? `data-mentor-view-pdf="${escapeHtml(f.fileId)}"` : "disabled";
               return `
                 <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 7px 11px; margin-top: 6px;">
                   <span style="font-size: 12.5px; color: #0f172a;">
@@ -2909,8 +3305,8 @@ async function loadMentorDashboard(mentorId, mentorName) {
                   <div style="display: flex; gap: 6px; flex-shrink: 0;">
                     <button type="button" class="btn-table-action" style="padding: 3px 9px; font-size: 11.5px;" ${viewAttr}>${escapeHtml(t("btnViewPdf"))}</button>
                     ${
-                      f.dataUrl
-                        ? `<a href="${f.dataUrl}" download="${escapeHtml(f.name)}" class="btn-table-action" style="padding: 3px 9px; font-size: 11.5px; text-decoration: none;">${escapeHtml(t("btnDownloadShort"))}</a>`
+                      canOpen
+                        ? `<button type="button" class="btn-table-action" style="padding: 3px 9px; font-size: 11.5px;" data-mentor-download-pdf="${escapeHtml(f.fileId)}">${escapeHtml(t("btnDownloadShort"))}</button>`
                         : ""
                     }
                   </div>
@@ -2938,12 +3334,59 @@ async function loadMentorDashboard(mentorId, mentorName) {
 
       const allMyFiles = getMentorAllSessionFiles(mentorId, myReports);
       ownReportsEl.querySelectorAll("[data-mentor-view-pdf]").forEach((btn) => {
-        btn.addEventListener("click", () => {
+        btn.addEventListener("click", async () => {
           const fid = btn.getAttribute("data-mentor-view-pdf");
           const targetFile = allMyFiles.find((f) => f.fileId === fid);
-          if (targetFile?.dataUrl) {
-            const blobUrl = createSafePdfBlobUrl(targetFile.dataUrl);
-            window.open(blobUrl, "_blank", "noopener");
+          if (!hasStoredFile(targetFile)) return;
+          const pendingTab = window.open("", "_blank");
+          try {
+            const url = await resolveFileObjectUrl(targetFile, "application/pdf");
+            if (!url) {
+              if (pendingTab) pendingTab.close();
+              showToast(t("syncErrorTitle"), t("noStoragePdfToView"), "error");
+              return;
+            }
+            if (pendingTab) {
+              try {
+                pendingTab.opener = null;
+                pendingTab.location.href = url;
+                return;
+              } catch (_) {}
+            }
+            window.open(url, "_blank", "noopener");
+          } catch (err) {
+            if (pendingTab) {
+              try { pendingTab.close(); } catch (_) {}
+            }
+            console.error("[Storage] Mentor PDF open failed:", err?.code, err?.message, err);
+            showToast(
+              t("syncErrorTitle"),
+              t("filePreviewLoadFailed", { code: err?.code || err?.message || "unknown" }),
+              "error"
+            );
+          }
+        });
+      });
+
+      ownReportsEl.querySelectorAll("[data-mentor-download-pdf]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const fid = btn.getAttribute("data-mentor-download-pdf");
+          const targetFile = allMyFiles.find((f) => f.fileId === fid);
+          if (!hasStoredFile(targetFile)) return;
+          try {
+            const url = await resolveFileObjectUrl(targetFile, "application/pdf");
+            if (!url) {
+              showToast(t("syncErrorTitle"), t("noStoragePdfToView"), "error");
+              return;
+            }
+            triggerDownloadFromUrl(url, targetFile.fileName || targetFile.name || "report.pdf");
+          } catch (err) {
+            console.error("[Storage] Mentor PDF download failed:", err?.code, err?.message, err);
+            showToast(
+              t("syncErrorTitle"),
+              t("filePreviewLoadFailed", { code: err?.code || err?.message || "unknown" }),
+              "error"
+            );
           }
         });
       });
@@ -3039,7 +3482,7 @@ function renderMentorStudentCards(students, checklistMap) {
           let actionHtml = "";
           if (FILES_ENABLED) {
             actionHtml = `<span style="font-size: 11.5px; color: #94a3b8;">${escapeHtml(t("noProof"))}</span>`;
-            if (dInfo && dInfo.dataUrl) {
+            if (hasStoredFile(dInfo)) {
               const stRaw = dInfo.status || "pending";
               const stLabel =
                 stRaw === "approved"
@@ -3466,6 +3909,11 @@ document.getElementById("monthly-report-form")?.addEventListener("submit", async
     return;
   }
 
+  if (collectedFiles.some((f) => Number(f?.size || 0) > MAX_REPORT_PDF_BYTES)) {
+    showToast(t("toastFileTooLargeTitle"), t("pdfMax10MbMsg"), "error");
+    return;
+  }
+
   // Validate against per-semester 6-session / 3-month cycle rules & strictly append without overwriting
   const myIdLower = String(currentUserId || "").trim().toLowerCase();
   const allReports = await dbQuery("monthlyReports", where("mentorId", "==", myIdLower));
@@ -3541,33 +3989,40 @@ document.getElementById("monthly-report-form")?.addEventListener("submit", async
     const nowIso = new Date().toISOString();
     const nowTs = Date.now();
     const randSuffix = Math.random().toString(36).slice(2, 7);
+    const safeMonthSegment = sanitizeStorageFileName(month, "month");
     const encodedFiles = [];
 
     for (let idx = 0; idx < collectedFiles.length; idx++) {
       const f = collectedFiles[idx];
-      const dataUrl = await fileToDataUrl(f);
       const monthSessionIdx = idx + 1;
       const fileId = `pdf_${myIdLower}_${month}_s${monthSessionIdx}_${nowTs}_${idx}_${randSuffix}`;
+      const safeFileSegment = sanitizeStorageFileName(fileId, `session_${monthSessionIdx}`);
+      const storagePath = `mentorReports/${myIdLower}/${safeMonthSegment}/${safeFileSegment}.pdf`;
 
-      // Permanently store full PDF binary in IndexedDB Vault (+ Firestore reportFiles if <700KB)
-      await savePdfToVault(fileId, {
-        fileId,
-        mentorId: myIdLower,
-        month,
-        name: f.name,
-        type: f.type || "application/pdf",
-        size: f.size,
-        uploadedAt: nowIso,
-        dataUrl
-      });
+      try {
+        await uploadBytes(storageRef(storage, storagePath), f, {
+          contentType: "application/pdf"
+        });
+      } catch (uploadErr) {
+        console.error("[Storage] mentor PDF upload failed:", uploadErr?.code, uploadErr?.message, uploadErr);
+        showToast(
+          t("uploadError"),
+          t("fileUploadToStorageFailed", { code: uploadErr?.code || uploadErr?.message || "unknown" }),
+          "error"
+        );
+        uploadErr._syncToastShown = true;
+        throw uploadErr;
+      }
 
       encodedFiles.push({
         fileId,
         name: f.name,
-        type: f.type || "application/pdf",
+        fileName: f.name,
+        type: "application/pdf",
+        contentType: "application/pdf",
         size: f.size,
-        uploadedAt: nowIso,
-        dataUrl
+        storagePath,
+        uploadedAt: nowIso
       });
     }
 
@@ -3677,56 +4132,30 @@ async function loadAdminDashboard() {
   renderAdminAll();
 }
 
-function getPendingArcStudentsCount() {
-  return adminRosterStudents.filter((stu) => {
-    const cl = adminChecklistsMap[stu._id];
-    const arcDoc = cl?.taskDocs?.arc;
-    const isApproved = arcDoc?.status === "approved";
-    const isPendingUpload = Boolean(arcDoc && arcDoc.dataUrl && arcDoc.status === "pending");
-    const isChecked = Boolean(cl?.tasks?.arc) && arcDoc?.status !== "rejected";
-    return !isApproved && !isPendingUpload && !isChecked;
-  }).length;
-}
-
 function renderAdminAll() {
   syncFilesEnabledVisibilityUI();
   const totalStudents = adminRosterStudents.length;
   const totalMentors = adminRosterMentors.length;
 
-  // Compute completion % and ARC stats from real student records (0 if no students)
+  // Compute completion % and ARC card receipt counts from real student records (0 if empty)
   let totalPctSum = 0;
   let fullyCompletedStudents = 0;
-  let missingArcStudents = 0;
-  let pendingArcProofsCount = 0;
-  let selfReportedArcReceivedCount = 0;
-  let selfReportedArcNotReceivedCount = 0;
-  let selfReportedArcNoAnswerCount = 0;
-  const distDatePassed = hasArcDistributionDatePassed(portalConfigCache?.arcDistributionDate);
+  let arcReceivedCount = 0;
+  let arcPendingReceiptCount = 0;
 
   adminRosterStudents.forEach((stu) => {
     const cl = adminChecklistsMap[stu._id] || { tasks: {}, taskDocs: {} };
     const tasks = cl.tasks || {};
-    const taskDocs = cl.taskDocs || {};
 
     const doneCount = CORE_TASKS.filter((k) => Boolean(tasks[k])).length;
     const pct = Math.round((doneCount / CORE_TASKS.length) * 100);
     totalPctSum += pct;
     if (doneCount === CORE_TASKS.length) fullyCompletedStudents++;
 
-    const arcDoc = taskDocs.arc;
-    if (!tasks.arc && !arcDoc) {
-      missingArcStudents++;
-    }
-    if (arcDoc && (arcDoc.status || "pending") === "pending") {
-      pendingArcProofsCount++;
-    }
-
-    if (cl.arcStatus === "received") {
-      selfReportedArcReceivedCount++;
-    } else if (cl.arcStatus === "not_received") {
-      selfReportedArcNotReceivedCount++;
-    } else if (distDatePassed) {
-      selfReportedArcNoAnswerCount++;
+    if (isStudentArcReceived(cl)) {
+      arcReceivedCount++;
+    } else {
+      arcPendingReceiptCount++;
     }
   });
 
@@ -3746,7 +4175,6 @@ function renderAdminAll() {
   const elCompSub = document.getElementById("kpi-admin-completion-sub");
   const elArcQueue = document.getElementById("kpi-admin-arc-queue");
   const elArcSub = document.getElementById("kpi-admin-arc-sub");
-  const elArcLabel = elArcQueue?.closest(".kpi-content-col")?.querySelector(".kpi-label-text");
   const elMentors = document.getElementById("kpi-admin-active-mentors");
   const elMentorsSub = document.getElementById("kpi-admin-mentors-sub");
 
@@ -3759,28 +4187,16 @@ function renderAdminAll() {
       total: totalStudents
     });
   }
-  if (!FILES_ENABLED) {
-    if (elArcLabel) {
-      elArcLabel.setAttribute("data-i18n", "kpiArcNotReceivedTitle");
-      elArcLabel.textContent = t("kpiArcNotReceivedTitle");
-    }
-    if (elArcQueue) elArcQueue.textContent = String(selfReportedArcNotReceivedCount);
-    if (elArcSub) {
-      elArcSub.textContent = t("kpiArcSelfReportedSub", {
-        received: selfReportedArcReceivedCount,
-        noAnswer: selfReportedArcNoAnswerCount
-      });
-    }
-  } else {
-    if (elArcQueue) elArcQueue.textContent = String(pendingArcProofsCount);
-    if (elArcSub) elArcSub.textContent = t("adminPendingReviewCount", { count: pendingArcProofsCount });
+  if (elArcQueue) elArcQueue.textContent = String(arcPendingReceiptCount);
+  if (elArcSub) {
+    elArcSub.textContent = t("kpiPendingArcReceiptSub", { count: arcReceivedCount });
   }
   if (elMentors) elMentors.textContent = String(totalMentors);
   if (elMentorsSub) elMentorsSub.textContent = t("adminStudentsAverageCount", { avg: avgStudentsPerMentor });
 
   // 2. Update Needs Attention Widget (Strictly 0 when empty + reactive ARC deadline)
   const attentionTotal =
-    (missingArcStudents > 0 ? 1 : 0) +
+    (arcPendingReceiptCount > 0 ? 1 : 0) +
     (FILES_ENABLED && pendingReportsCount > 0 ? 1 : 0) +
     (unassignedStudents.length > 0 ? 1 : 0);
   const elAttBadge = document.getElementById("needs-attention-badge");
@@ -3792,7 +4208,7 @@ function renderAdminAll() {
   const deadlineInfo = computeArcDeadlineInfo(portalConfigCache?.arcDeadline);
 
   if (elAttBadge) elAttBadge.textContent = String(attentionTotal);
-  if (elAttArc) elAttArc.textContent = t("attentionArcCountLabel", { count: missingArcStudents });
+  if (elAttArc) elAttArc.textContent = t("attentionArcCountLabel", { count: arcPendingReceiptCount });
   if (elAttArcDeadline) {
     elAttArcDeadline.textContent = t("attentionArcDueDynamic", {
       due: deadlineInfo.formattedDue,
@@ -3806,16 +4222,9 @@ function renderAdminAll() {
     });
   }
 
-  // 3. Render Step 6 Self-Reported ARC Follow-Up Section & Legacy File Review Table (when FILES_ENABLED)
-  renderAdminArcFollowupSection(
-    selfReportedArcReceivedCount,
-    selfReportedArcNotReceivedCount,
-    selfReportedArcNoAnswerCount
-  );
-  if (FILES_ENABLED) {
-    renderAdminArcTable();
-    updateAdminArcWarningStatusUI();
-  }
+  // 3. Render Pending ARC Card Receipt Tracker & Warning Status
+  renderAdminArcFollowupSection(arcReceivedCount, arcPendingReceiptCount);
+  updateAdminArcWarningStatusUI();
 
   // 4. Render People Overview & Detailed Roster
   renderAdminPeopleOverview(avgCompletionPct, unassignedStudents);
@@ -3847,120 +4256,176 @@ function renderAdminAll() {
   }
 }
 
-// ---------- STEP 6: SELF-REPORTED ARC FOLLOW-UP ("ARC NOT RECEIVED" LIST & COUNTS) ----------
-function renderAdminArcFollowupSection(receivedCount, notReceivedCount, noAnswerCount) {
+// ---------- PENDING ARC CARD RECEIPT TRACKER (COLLAPSIBLE ACCORDION, arc_received !== true) ----------
+function syncPendingArcReceiptAccordionUI() {
+  const drawer = document.getElementById("admin-pending-arc-receipt-drawer");
+  const toggleBtn = document.getElementById("btn-toggle-pending-arc-receipt");
+  const chevronEl = document.getElementById("pending-arc-receipt-chevron");
+
+  if (drawer) {
+    drawer.hidden = !isPendingArcReceiptExpanded;
+    drawer.style.display = isPendingArcReceiptExpanded ? "block" : "none";
+  }
+  if (toggleBtn) {
+    toggleBtn.classList.toggle("expanded", isPendingArcReceiptExpanded);
+    toggleBtn.setAttribute("aria-expanded", String(isPendingArcReceiptExpanded));
+  }
+  if (chevronEl) {
+    chevronEl.textContent = isPendingArcReceiptExpanded ? "▲" : "▼";
+  }
+}
+
+function syncPendingArcDeptDropdown(nonReceivingStudents) {
+  const deptSelect = document.getElementById("admin-filter-pending-arc-dept");
+  if (!deptSelect) return;
+
+  const deptLabelMap = new Map();
+  const deptCountMap = new Map();
+
+  nonReceivingStudents.forEach((item) => {
+    const label = formatDepartmentLabel(item.rawDepartment);
+    if (!label) return;
+    const key = normalizeDepartmentKey(label);
+    if (!deptLabelMap.has(key)) {
+      deptLabelMap.set(key, label);
+      deptCountMap.set(key, 0);
+    }
+    deptCountMap.set(key, (deptCountMap.get(key) || 0) + 1);
+  });
+
+  if (pendingArcReceiptDeptFilter !== "all" && !deptLabelMap.has(pendingArcReceiptDeptFilter)) {
+    pendingArcReceiptDeptFilter = "all";
+  }
+
+  const sortedEntries = Array.from(deptLabelMap.entries()).sort((a, b) => a[1].localeCompare(b[1]));
+  deptSelect.innerHTML =
+    `<option value="all" ${pendingArcReceiptDeptFilter === "all" ? "selected" : ""}>${escapeHtml(t("allDepartmentsOption"))}</option>` +
+    sortedEntries
+      .map(([key, label]) => {
+        const count = deptCountMap.get(key) || 0;
+        return `<option value="${escapeHtml(key)}" ${
+          pendingArcReceiptDeptFilter === key ? "selected" : ""
+        }>${escapeHtml(label)} (${count})</option>`;
+      })
+      .join("");
+}
+
+function renderAdminArcFollowupSection(receivedCountArg, notReceivedCountArg) {
+  let computedReceived = 0;
+  let computedNotReceived = 0;
+  if (typeof receivedCountArg !== "number" || typeof notReceivedCountArg !== "number") {
+    adminRosterStudents.forEach((stu) => {
+      if (isStudentArcReceived(adminChecklistsMap[stu._id])) {
+        computedReceived++;
+      } else {
+        computedNotReceived++;
+      }
+    });
+  } else {
+    computedReceived = receivedCountArg;
+    computedNotReceived = notReceivedCountArg;
+  }
+
   const elReceived = document.getElementById("admin-arc-count-received");
   const elNotReceived = document.getElementById("admin-arc-count-not-received");
-  const elNoAnswer = document.getElementById("admin-arc-count-no-answer");
+  const headingEl = document.getElementById("admin-pending-arc-toggle-heading");
+  const badgeEl = document.getElementById("admin-arc-pending-receipt-badge");
+  const countFooter = document.getElementById("admin-arc-table-count");
   const tbody = document.getElementById("admin-arc-not-received-tbody");
 
-  if (elReceived) elReceived.textContent = String(receivedCount ?? 0);
-  if (elNotReceived) elNotReceived.textContent = String(notReceivedCount ?? 0);
-  if (elNoAnswer) elNoAnswer.textContent = String(noAnswerCount ?? 0);
-  if (!tbody) return;
+  if (elReceived) elReceived.textContent = String(computedReceived);
+  if (elNotReceived) elNotReceived.textContent = String(computedNotReceived);
 
-  const notReceivedStudents = adminRosterStudents
-    .filter((stu) => adminChecklistsMap[stu._id]?.arcStatus === "not_received")
+  const activeMentorIdSet = getActiveMentorIdSet(adminRosterMentors);
+  const mentorLookup = new Map(
+    adminRosterMentors.map((m) => [String(m._id || "").toLowerCase(), m.name || m._id])
+  );
+
+  const nonReceivingStudents = adminRosterStudents
+    .filter((stu) => !isStudentArcReceived(adminChecklistsMap[stu._id]))
     .map((stu) => {
       const cl = adminChecklistsMap[stu._id] || {};
+      const mIdLower = String(stu.mentorId || "").toLowerCase();
+      const hasValidMentor = Boolean(mIdLower && activeMentorIdSet.has(mIdLower));
+      const assignedMentorLabel = hasValidMentor
+        ? `${mentorLookup.get(mIdLower) || mIdLower} (${mIdLower})`
+        : t("unassignedMentorLabel");
       return {
         studentId: stu._id,
         studentName: stu.name || cl.name || stu._id,
-        department: formatDepartmentLabel(stu.department),
-        reportedAt: cl.arcReportedAt || cl.updatedAt || ""
+        rawDepartment: stu.department || "",
+        department: formatDepartmentLabel(stu.department) || t("unassignedDeptBadge"),
+        assignedMentorLabel
       };
     })
-    .sort((a, b) => String(b.reportedAt || "").localeCompare(String(a.reportedAt || "")));
+    .sort((a, b) => String(a.studentId).localeCompare(String(b.studentId)));
 
-  if (notReceivedStudents.length === 0) {
-    tbody.innerHTML = `
-      <tr>
-        <td colspan="5" style="text-align: center; padding: 24px; color: #94a3b8;">
-          ${escapeHtml(t("noArcNotReceivedStudents"))}
-        </td>
-      </tr>
-    `;
+  const totalPending = nonReceivingStudents.length;
+  const formattedTotal = totalPending.toLocaleString();
+  if (headingEl) {
+    headingEl.textContent =
+      totalPending === 1
+        ? t("adminPendingArcToggleHeadingSingle")
+        : t("adminPendingArcToggleHeading", { count: formattedTotal });
+  }
+  if (badgeEl) {
+    badgeEl.textContent =
+      totalPending === 1
+        ? t("pendingArcReceiptSingleBadge")
+        : t("pendingArcReceiptCountBadge", { count: totalPending });
+  }
+
+  syncPendingArcDeptDropdown(nonReceivingStudents);
+  syncPendingArcReceiptAccordionUI();
+
+  if (!isPendingArcReceiptExpanded) {
+    if (tbody) tbody.innerHTML = "";
+    if (countFooter) {
+      countFooter.textContent =
+        totalPending === 0
+          ? t("noPendingArcReceiptStudents")
+          : t("pendingArcCollapsedFooter", { total: formattedTotal });
+    }
     return;
   }
 
-  tbody.innerHTML = notReceivedStudents
-    .map((item) => {
-      const dateStr = item.reportedAt
-        ? String(item.reportedAt).slice(0, 16).replace("T", " ")
-        : "—";
-      return `
-        <tr data-arc-not-received-id="${escapeHtml(item.studentId)}">
-          <td>
-            <div class="table-student-cell">
-              <div class="table-avatar-sm">${escapeHtml(getInitials(item.studentName))}</div>
-              <div class="table-student-info">
-                <strong>${escapeHtml(item.studentName)}</strong>
-              </div>
-            </div>
-          </td>
-          <td><strong>${escapeHtml(item.studentId)}</strong></td>
-          <td>${escapeHtml(item.department || t("unassignedDeptBadge"))}</td>
-          <td>${escapeHtml(dateStr)}</td>
-          <td>
-            <span class="status-pill-badge rejected">${escapeHtml(
-              t("arcStatusNotReceivedSelfReported")
-            )}</span>
-          </td>
-        </tr>
-      `;
-    })
-    .join("");
-}
+  const searchQuery = (document.getElementById("admin-search-pending-arc-receipt")?.value || "")
+    .trim()
+    .toLowerCase();
+  const deptVal = (
+    document.getElementById("admin-filter-pending-arc-dept")?.value ||
+    pendingArcReceiptDeptFilter ||
+    "all"
+  ).toLowerCase();
+  pendingArcReceiptDeptFilter = deptVal;
 
-// ---------- ARC PROOF REVIEWS TABLE ----------
-function renderAdminArcTable() {
-  const tbody = document.getElementById("admin-arc-tbody");
-  const pendingBadge = document.getElementById("admin-arc-pending-badge");
-  const countFooter = document.getElementById("admin-arc-table-count");
-  if (!tbody) return;
-
-  const searchQuery = (document.getElementById("admin-search-arc-reviews")?.value || "").trim().toLowerCase();
-  const statusFilter = document.getElementById("admin-filter-arc-status")?.value || "all";
-
-  const submissions = [];
-  let totalPending = 0;
-
-  adminRosterStudents.forEach((stu) => {
-    const cl = adminChecklistsMap[stu._id];
-    const arcDoc = cl?.taskDocs?.arc;
-    if (arcDoc && arcDoc.dataUrl) {
-      const st = arcDoc.status || "pending";
-      if (st === "pending") totalPending++;
-      submissions.push({
-        studentId: stu._id,
-        studentName: stu.name || cl.name || stu._id,
-        docInfo: arcDoc,
-        status: st
-      });
-    }
-  });
-
-  if (pendingBadge) pendingBadge.textContent = t("pendingCountBadge", { count: totalPending });
-
-  const filtered = submissions.filter((item) => {
-    if (statusFilter !== "all" && item.status !== statusFilter) return false;
-    if (
-      searchQuery &&
-      !item.studentName.toLowerCase().includes(searchQuery) &&
-      !String(item.studentId).toLowerCase().includes(searchQuery)
-    ) {
+  const filtered = nonReceivingStudents.filter((item) => {
+    if (deptVal !== "all" && normalizeDepartmentKey(item.rawDepartment) !== deptVal) {
       return false;
     }
-    return true;
+    if (!searchQuery) return true;
+    return (
+      String(item.studentId).toLowerCase().includes(searchQuery) ||
+      String(item.studentName).toLowerCase().includes(searchQuery) ||
+      String(item.department).toLowerCase().includes(searchQuery) ||
+      String(item.assignedMentorLabel).toLowerCase().includes(searchQuery)
+    );
   });
 
-  if (countFooter) countFooter.textContent = t("showingSubmissionsCount", { count: filtered.length });
+  if (countFooter) {
+    countFooter.textContent = t("showingPendingArcStudents", {
+      shown: filtered.length,
+      total: totalPending
+    });
+  }
+
+  if (!tbody) return;
 
   if (filtered.length === 0) {
     tbody.innerHTML = `
       <tr>
-        <td colspan="5" style="text-align: center; padding: 28px; color: #94a3b8;">
-          ${escapeHtml(t("noArcSubmissionsFound"))}
+        <td colspan="5" style="text-align: center; padding: 24px; color: #94a3b8;">
+          ${escapeHtml(totalPending === 0 ? t("noPendingArcReceiptStudents") : t("noMatchingPendingArcStudents"))}
         </td>
       </tr>
     `;
@@ -3968,75 +4433,43 @@ function renderAdminArcTable() {
   }
 
   tbody.innerHTML = filtered
-    .map((item) => {
-      const st = item.status;
-      const badgeClass = st === "approved" ? "approved" : st === "rejected" ? "rejected" : "pending";
-      const badgeLabel =
-        st === "approved" ? t("statusApproved") : st === "rejected" ? t("statusRejected") : t("statusPending");
-      const dateStr = item.docInfo.uploadedAt
-        ? item.docInfo.uploadedAt.slice(0, 10)
-        : t("recentlyLabel");
-
-      return `
-        <tr>
+    .map(
+      (item) => `
+        <tr data-arc-not-received-id="${escapeHtml(item.studentId)}">
+          <td><strong>${escapeHtml(item.studentId)}</strong></td>
           <td>
             <div class="table-student-cell">
               <div class="table-avatar-sm">${escapeHtml(getInitials(item.studentName))}</div>
               <div class="table-student-info">
                 <strong>${escapeHtml(item.studentName)}</strong>
-                <span>${escapeHtml(t("idLabel", { id: item.studentId }))}</span>
               </div>
             </div>
           </td>
+          <td>${escapeHtml(item.department)}</td>
+          <td>${escapeHtml(item.assignedMentorLabel)}</td>
           <td>
-            <span class="table-doc-pill">📄 ${escapeHtml(item.docInfo.fileName || "ARC_Application.pdf")}</span>
-          </td>
-          <td>${escapeHtml(dateStr)}</td>
-          <td>
-            <span class="status-pill-badge ${badgeClass}">• ${escapeHtml(badgeLabel)}</span>
-          </td>
-          <td>
-            <div class="table-action-btns">
-              ${
-                st !== "approved"
-                  ? `<button type="button" class="btn-table-action approve-inline" data-quick-approve-arc="${escapeHtml(item.studentId)}">${escapeHtml(t("btnApproveShort"))}</button>`
-                  : ""
-              }
-              <button type="button" class="btn-table-action" data-review-arc="${escapeHtml(item.studentId)}">${escapeHtml(t("btnReviewShort"))}</button>
-            </div>
+            <span class="status-pill-badge rejected">${escapeHtml(t("arcReceiptStatusNotReceived"))}</span>
           </td>
         </tr>
-      `;
-    })
+      `
+    )
     .join("");
-
-  tbody.querySelectorAll("[data-quick-approve-arc]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const sId = btn.getAttribute("data-quick-approve-arc");
-      await updateDocumentReviewStatus(sId, "arc", "approved", t("verifiedByOfficeNote"));
-    });
-  });
-
-  tbody.querySelectorAll("[data-review-arc]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const sId = btn.getAttribute("data-review-arc");
-      const cl = adminChecklistsMap[sId];
-      const stu = adminRosterStudents.find((s) => s._id === sId);
-      if (cl?.taskDocs?.arc) {
-        openDocumentModal({
-          studentId: sId,
-          studentName: stu?.name || cl.name || sId,
-          taskId: "arc",
-          docInfo: cl.taskDocs.arc,
-          viewerRole: "admin"
-        });
-      }
-    });
-  });
 }
 
-document.getElementById("admin-search-arc-reviews")?.addEventListener("input", renderAdminArcTable);
-document.getElementById("admin-filter-arc-status")?.addEventListener("change", renderAdminArcTable);
+document.getElementById("btn-toggle-pending-arc-receipt")?.addEventListener("click", () => {
+  isPendingArcReceiptExpanded = !isPendingArcReceiptExpanded;
+  syncPendingArcReceiptAccordionUI();
+  renderAdminArcFollowupSection();
+});
+
+document.getElementById("admin-search-pending-arc-receipt")?.addEventListener("input", () => {
+  renderAdminArcFollowupSection();
+});
+
+document.getElementById("admin-filter-pending-arc-dept")?.addEventListener("change", (e) => {
+  pendingArcReceiptDeptFilter = (e.target?.value || "all").toLowerCase();
+  renderAdminArcFollowupSection();
+});
 
 // ---------- URGENT ARC WARNING BUTTON (SPINNER, DEBOUNCE, COOLDOWN & CONFIRMATION MODAL) ----------
 function updateAdminArcWarningStatusUI() {
@@ -4106,7 +4539,6 @@ function updateAdminArcWarningStatusUI() {
 });
 
 document.getElementById("btn-broadcast-arc-warning")?.addEventListener("click", async () => {
-  if (!FILES_ENABLED) return;
   const btnEl = document.getElementById("btn-broadcast-arc-warning");
   if (!btnEl || isSendingArcWarning || btnEl.disabled) return;
 
@@ -4133,14 +4565,9 @@ document.getElementById("btn-broadcast-arc-warning")?.addEventListener("click", 
   try {
     await new Promise((resolve) => setTimeout(resolve, 450));
 
-    const pendingStudents = adminRosterStudents.filter((stu) => {
-      const cl = adminChecklistsMap[stu._id];
-      const arcDoc = cl?.taskDocs?.arc;
-      const isApproved = arcDoc?.status === "approved";
-      const isPendingUpload = Boolean(arcDoc && arcDoc.dataUrl && arcDoc.status === "pending");
-      const isChecked = Boolean(cl?.tasks?.arc) && arcDoc?.status !== "rejected";
-      return !isApproved && !isPendingUpload && !isChecked;
-    });
+    const pendingStudents = adminRosterStudents.filter(
+      (stu) => !isStudentArcReceived(adminChecklistsMap[stu._id])
+    );
     const pendingCount = pendingStudents.length;
     const nowIso = new Date().toISOString();
     const dlInfo = computeArcDeadlineInfo(portalConfigCache?.arcDeadline, portalConfigCache?.arcCustomMessage);
@@ -4507,6 +4934,7 @@ function renderDetailedRosterTable() {
                   <td>
                     <div class="table-action-btns">
                       <button type="button" class="btn-table-action" data-chat-person="${escapeHtml(m._id)}" data-chat-name="${escapeHtml(m.name || m._id)}">${escapeHtml(t("btnMessageShort"))}</button>
+                      <button type="button" class="btn-table-action" data-reset-password="${escapeHtml(m._id)}" data-reset-name="${escapeHtml(m.name || m._id)}">🔑 ${escapeHtml(t("btnResetPasswordShort"))}</button>
                       <button type="button" class="btn-table-action" style="color: #dc2626;" data-delete-person="${escapeHtml(m._id)}">🗑️</button>
                     </div>
                   </td>
@@ -4537,32 +4965,11 @@ function renderDetailedRosterTable() {
               const cl = adminChecklistsMap[s._id] || { tasks: {}, taskDocs: {} };
               const doneCount = CORE_TASKS.filter((k) => Boolean(cl.tasks?.[k])).length;
               const pct = Math.round((doneCount / CORE_TASKS.length) * 100);
-              let arcBadgeClass = "pending";
-              let arcStatusLabel = "";
-              if (!FILES_ENABLED) {
-                if (cl.arcStatus === "received") {
-                  arcBadgeClass = "approved";
-                  arcStatusLabel = t("arcStatusReceivedSelfReported");
-                } else if (cl.arcStatus === "not_received") {
-                  arcBadgeClass = "rejected";
-                  arcStatusLabel = t("arcStatusNotReceivedSelfReported");
-                } else {
-                  arcBadgeClass = "pending";
-                  arcStatusLabel = t("arcStatusNoAnswerYet");
-                }
-              } else {
-                const arcStatus = cl.taskDocs?.arc?.status || (cl.tasks?.arc ? "approved" : "none");
-                arcBadgeClass =
-                  arcStatus === "approved" ? "approved" : arcStatus === "rejected" ? "rejected" : "pending";
-                arcStatusLabel =
-                  arcStatus === "none"
-                    ? t("notSubmittedLabel")
-                    : arcStatus === "approved"
-                    ? t("statusApproved")
-                    : arcStatus === "rejected"
-                    ? t("statusRejected")
-                    : t("statusPending");
-              }
+              const arcReceived = isStudentArcReceived(cl);
+              const arcBadgeClass = arcReceived ? "approved" : "rejected";
+              const arcStatusLabel = arcReceived
+                ? t("arcReceiptStatusReceived")
+                : t("arcReceiptStatusNotReceived");
               const isChecked = selectedRosterIds.has(s._id) ? "checked" : "";
               const sDeptLabel = formatDepartmentLabel(s.department);
               const sDeptKey = normalizeDepartmentKey(sDeptLabel);
@@ -4625,6 +5032,7 @@ function renderDetailedRosterTable() {
                   </td>
                   <td>
                     <div class="table-action-btns">
+                      <button type="button" class="btn-table-action" data-reset-password="${escapeHtml(s._id)}" data-reset-name="${escapeHtml(s.name || s._id)}">🔑 ${escapeHtml(t("btnResetPasswordShort"))}</button>
                       <button type="button" class="btn-table-action" style="color: #dc2626;" data-delete-person="${escapeHtml(s._id)}">🗑️</button>
                     </div>
                   </td>
@@ -4717,7 +5125,277 @@ function renderDetailedRosterTable() {
       await performDeletePerson();
     });
   });
+
+  listEl.querySelectorAll("[data-reset-password]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const personId = String(btn.getAttribute("data-reset-password") || "").trim().toLowerCase();
+      if (!personId) return;
+      await runAdminCredentialsAction({
+        fnName: "resetUserPassword",
+        payload: { id: personId },
+        mode: "reset",
+        triggerBtn: btn,
+        busyKey: "resettingPasswordShort"
+      });
+    });
+  });
 }
+
+// ---------- ADMIN ACCOUNT PROVISIONING, PASSWORD RESET & CREDENTIALS MODAL ----------
+let lastIssuedCredentials = [];
+let pendingCsvProvisionIds = [];
+let isAccountOperationRunning = false;
+
+function openCredentialsResultModal({ mode = "provision", credentials = [] } = {}) {
+  const modal = document.getElementById("credentials-result-modal");
+  const titleEl = document.getElementById("credentials-modal-title");
+  const summaryEl = document.getElementById("credentials-modal-summary");
+  const emptyEl = document.getElementById("credentials-empty-msg");
+  const tableWrapEl = document.getElementById("credentials-table-wrap");
+  const tbodyEl = document.getElementById("credentials-modal-tbody");
+  const downloadBtn = document.getElementById("btn-download-credentials-csv");
+
+  lastIssuedCredentials = Array.isArray(credentials)
+    ? credentials.map((c) => ({
+        id: String(c?.id || "").trim().toLowerCase(),
+        name: String(c?.name || c?.id || ""),
+        role: String(c?.role || "student"),
+        tempPassword: String(c?.tempPassword || "")
+      }))
+    : [];
+
+  if (titleEl) {
+    const titleKey =
+      mode === "reset"
+        ? "credentialsModalTitleReset"
+        : mode === "migration"
+          ? "credentialsModalTitleMigration"
+          : "credentialsModalTitleProvision";
+    titleEl.textContent = t(titleKey);
+  }
+
+  if (lastIssuedCredentials.length === 0) {
+    if (summaryEl) {
+      summaryEl.textContent = "";
+      summaryEl.style.display = "none";
+    }
+    if (emptyEl) {
+      emptyEl.textContent = t(
+        mode === "migration" ? "credentialsNoneToSecure" : "credentialsNoneProvisioned"
+      );
+      emptyEl.style.display = "block";
+    }
+    if (tableWrapEl) tableWrapEl.style.display = "none";
+    if (downloadBtn) downloadBtn.style.display = "none";
+    if (tbodyEl) tbodyEl.innerHTML = "";
+  } else {
+    if (summaryEl) {
+      summaryEl.textContent = t("credentialsCreatedSummary", {
+        count: lastIssuedCredentials.length
+      });
+      summaryEl.style.display = "block";
+    }
+    if (emptyEl) emptyEl.style.display = "none";
+    if (tableWrapEl) tableWrapEl.style.display = "block";
+    if (downloadBtn) downloadBtn.style.display = "inline-flex";
+    if (tbodyEl) {
+      tbodyEl.innerHTML = lastIssuedCredentials
+        .map(
+          (item) => `
+            <tr>
+              <td><strong>${escapeHtml(item.id)}</strong></td>
+              <td>${escapeHtml(item.name)}</td>
+              <td>${escapeHtml(item.role)}</td>
+              <td><code style="font-size: 13px; font-weight: 700; letter-spacing: 0.04em; background: #f1f5f9; padding: 3px 8px; border-radius: 6px; user-select: all;">${escapeHtml(item.tempPassword)}</code></td>
+            </tr>
+          `
+        )
+        .join("");
+    }
+  }
+
+  if (modal) modal.style.display = "flex";
+}
+
+function closeCredentialsResultModal() {
+  lastIssuedCredentials = [];
+  const modal = document.getElementById("credentials-result-modal");
+  const tbodyEl = document.getElementById("credentials-modal-tbody");
+  const summaryEl = document.getElementById("credentials-modal-summary");
+  if (tbodyEl) tbodyEl.innerHTML = "";
+  if (summaryEl) summaryEl.textContent = "";
+  if (modal) modal.style.display = "none";
+}
+
+function downloadCredentialsCsv() {
+  if (!Array.isArray(lastIssuedCredentials) || lastIssuedCredentials.length === 0) return;
+  const rows = [
+    ["id", "name", "role", "temp_password"],
+    ...lastIssuedCredentials.map((c) => [c.id, c.name, c.role, c.tempPassword])
+  ];
+  const csvContent = rows
+    .map((r) => r.map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`).join(","))
+    .join("\n");
+  const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `ksu_compass_credentials_${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+
+  showToast(
+    t("toastCredentialsCsvDownloadedTitle"),
+    t("toastCredentialsCsvDownloadedMsg"),
+    "warning"
+  );
+}
+
+async function invokeAdminAccountCallable(fnName, payload = {}) {
+  if (currentRole !== "admin") {
+    throw new Error("Admin session required.");
+  }
+  const callable = httpsCallable(functions, fnName);
+  const res = await callable(payload);
+  return res.data;
+}
+
+async function runAdminCredentialsAction({
+  fnName,
+  payload = {},
+  mode = "provision",
+  triggerBtn = null,
+  busyKey = "provisioningAccountsBtnBusy"
+}) {
+  if (isAccountOperationRunning || currentRole !== "admin") return;
+  isAccountOperationRunning = true;
+  const origHtml = triggerBtn ? triggerBtn.innerHTML : "";
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = t(busyKey);
+  }
+  try {
+    const data = await invokeAdminAccountCallable(fnName, payload);
+    const list = Array.isArray(data) ? data : data && data.tempPassword ? [data] : [];
+    openCredentialsResultModal({ mode, credentials: list });
+  } catch (err) {
+    const code = String(err?.code || err?.message || "unknown");
+    console.error(`[Accounts] Callable ${fnName} failed:`, err?.code, err?.message, err);
+    const msgKey = code.includes("permission-denied")
+      ? "errAccountPermissionDenied"
+      : "errAccountCallableFailed";
+    showToast(t("syncErrorTitle"), t(msgKey, { code }), "error");
+  } finally {
+    isAccountOperationRunning = false;
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.innerHTML = origHtml;
+    }
+  }
+}
+
+document.getElementById("btn-provision-accounts")?.addEventListener("click", async (e) => {
+  await runAdminCredentialsAction({
+    fnName: "provisionAccounts",
+    payload: {},
+    mode: "provision",
+    triggerBtn: e.currentTarget,
+    busyKey: "provisioningAccountsBtnBusy"
+  });
+});
+
+document.getElementById("btn-secure-default-accounts")?.addEventListener("click", async (e) => {
+  await runAdminCredentialsAction({
+    fnName: "resetDefaultPasswordAccounts",
+    payload: {},
+    mode: "migration",
+    triggerBtn: e.currentTarget,
+    busyKey: "securingDefaultAccountsBtnBusy"
+  });
+});
+
+let isMigrationOperationRunning = false;
+
+async function runAdminMigrationCallable({
+  fnName,
+  triggerBtn,
+  busyKey,
+  titleKey,
+  msgKey,
+  afterSuccess
+}) {
+  if (isMigrationOperationRunning) return;
+  isMigrationOperationRunning = true;
+  const origHtml = triggerBtn ? triggerBtn.innerHTML : "";
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.innerHTML = `<span class="btn-spinner"></span><span>${escapeHtml(t(busyKey))}</span>`;
+  }
+  try {
+    const fn = httpsCallable(functions, fnName);
+    const res = await fn({});
+    const summary = res?.data || {};
+    showToast(t(titleKey), t(msgKey, summary), "success");
+    if (typeof afterSuccess === "function") {
+      await afterSuccess(summary);
+    }
+  } catch (err) {
+    console.error(`[Migration] ${fnName} failed:`, err?.code, err?.message, err);
+    const code = String(err?.code || err?.message || "unknown").replace(/^functions\//, "");
+    const errMsgKey = code.includes("permission-denied") ? "errAccountPermissionDenied" : "errMigrationFailed";
+    showToast(t("syncErrorTitle"), t(errMsgKey, { code }), "error");
+  } finally {
+    isMigrationOperationRunning = false;
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.innerHTML = origHtml;
+    }
+  }
+}
+
+document.getElementById("btn-migrate-legacy-files")?.addEventListener("click", async (e) => {
+  await runAdminMigrationCallable({
+    fnName: "migrateLegacyFiles",
+    triggerBtn: e.currentTarget,
+    busyKey: "migratingLegacyFiles",
+    titleKey: "toastMigrateLegacyFilesTitle",
+    msgKey: "toastMigrateLegacyFilesMsg",
+    afterSuccess: async () => {
+      resolvedStorageUrlCache.clear();
+      await loadAdminDashboard();
+    }
+  });
+});
+
+document.getElementById("btn-migrate-legacy-chats")?.addEventListener("click", async (e) => {
+  await runAdminMigrationCallable({
+    fnName: "migrateLegacyChats",
+    triggerBtn: e.currentTarget,
+    busyKey: "migratingLegacyChats",
+    titleKey: "toastMigrateLegacyChatsTitle",
+    msgKey: "toastMigrateLegacyChatsMsg",
+    afterSuccess: async () => {
+      await renderMessengerThreadsList();
+      await refreshMessengerUnreadBadges(false, { useSnapshot: true });
+    }
+  });
+});
+
+document.getElementById("btn-download-credentials-csv")?.addEventListener("click", () => {
+  downloadCredentialsCsv();
+});
+
+["credentials-modal-close", "credentials-modal-ok"].forEach((id) => {
+  document.getElementById(id)?.addEventListener("click", closeCredentialsResultModal);
+});
+
+document.getElementById("credentials-result-modal")?.addEventListener("click", (e) => {
+  if (e.target?.id === "credentials-result-modal") {
+    closeCredentialsResultModal();
+  }
+});
 
 // People Tabs Switching & Single-Tab Accordion Toggle ("Students [X] ▼/▲", "Mentors [X]", "Unassigned [X]")
 document.querySelectorAll("[data-people-tab]").forEach((btn) => {
@@ -4769,7 +5447,10 @@ document.getElementById("btn-delete-selected-students")?.addEventListener("click
 
 // ---------- INTERACTIVE NEEDS ATTENTION ROWS ----------
 document.getElementById("btn-attention-arc")?.addEventListener("click", () => {
-  const targetEl = document.getElementById(FILES_ENABLED ? "admin-arc-card" : "admin-arc-followup-box");
+  isPendingArcReceiptExpanded = true;
+  syncPendingArcReceiptAccordionUI();
+  renderAdminArcFollowupSection();
+  const targetEl = document.getElementById("admin-arc-followup-box");
   targetEl?.scrollIntoView({ behavior: "smooth" });
   showToast(t("toastArcStatusTitle"), t("toastArcStatusMsg"), "info");
 });
@@ -4888,6 +5569,8 @@ document.getElementById("add-person-form")?.addEventListener("submit", async (e)
               mentorId,
               tasks: {},
               taskDocs: {},
+              arc_received: false,
+              arcReceivedAt: null,
               createdAt: nowIso
             },
             true,
@@ -5055,12 +5738,20 @@ function openCsvImportFeedbackModal(summary) {
 
     metaEl.innerHTML = `${deptItems ? `<div>${deptItems}</div>` : ""}${warningsHtml}`;
   }
+  const importedIds = Array.isArray(summary.importedIds) ? summary.importedIds : [];
+  pendingCsvProvisionIds = importedIds;
+  const promptEl = document.getElementById("csv-feedback-provision-prompt");
+  const provisionBtn = document.getElementById("btn-csv-provision-accounts");
+  const showPrompt = importedIds.length > 0;
+  if (promptEl) promptEl.style.display = showPrompt ? "block" : "none";
+  if (provisionBtn) provisionBtn.style.display = showPrompt ? "inline-flex" : "none";
   if (modalEl) {
     modalEl.style.display = "flex";
   }
 }
 
 function closeCsvImportFeedbackModal() {
+  pendingCsvProvisionIds = [];
   const modalEl = document.getElementById("csv-import-feedback-modal");
   if (modalEl) modalEl.style.display = "none";
 }
@@ -5115,9 +5806,18 @@ function renderCsvImportSummaryBanner(summary) {
   `;
 }
 
+function isValidFirestoreDocId(id) {
+  const s = String(id || "").trim();
+  if (!s || s === "." || s === ".." || s.includes("/")) return false;
+  if (/^__.*__$/.test(s)) return false;
+  return new TextEncoder().encode(s).length <= 1500;
+}
+
 // Header-Based Auto-Detection & Department-Matching Round-Robin Engine
-async function importRosterCsvText(text) {
-  const lines = String(text || "")
+async function importRosterCsvText(text, options = {}) {
+  const { onProgress = null } = options || {};
+  const cleanText = String(text || "").replace(/^\uFEFF/, "");
+  const lines = cleanText
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
@@ -5156,9 +5856,26 @@ async function importRosterCsvText(text) {
     isHeaderRow && ("student_id" in headerMap || ("department" in headerMap && !isMentorCsvHeader));
 
   const startIdx = isHeaderRow ? 1 : 0;
-  const parsedMentors = [];
-  const parsedStudents = [];
+  const parsedMentorsById = new Map();
+  const parsedStudentsById = new Map();
   const phoneValidationErrors = [];
+  const departmentMismatchWarnings = [];
+
+  const pushMentorRow = (rowObj) => {
+    if (!isValidFirestoreDocId(rowObj.id)) {
+      departmentMismatchWarnings.push(t("errInvalidCsvIdSkipped", { id: rowObj.id || "(empty)" }));
+      return;
+    }
+    parsedMentorsById.set(rowObj.id, rowObj);
+  };
+
+  const pushStudentRow = (rowObj) => {
+    if (!isValidFirestoreDocId(rowObj.id)) {
+      departmentMismatchWarnings.push(t("errInvalidCsvIdSkipped", { id: rowObj.id || "(empty)" }));
+      return;
+    }
+    parsedStudentsById.set(rowObj.id, rowObj);
+  };
 
   for (let i = startIdx; i < lines.length; i++) {
     const cols = parseCsvRow(lines[i]);
@@ -5186,7 +5903,7 @@ async function importRosterCsvText(text) {
         continue;
       }
 
-      parsedMentors.push({ id, name, email, department, phone });
+      pushMentorRow({ id, name, email, department, phone });
       continue;
     }
 
@@ -5218,10 +5935,10 @@ async function importRosterCsvText(text) {
           );
           continue;
         }
-        parsedMentors.push({ id, name, email, department, phone });
+        pushMentorRow({ id, name, email, department, phone });
       } else {
         const requestedMentorId = mentorIdx !== undefined ? (cols[mentorIdx] || "").trim().toLowerCase() : "";
-        parsedStudents.push({ id, name, email, department, requestedMentorId });
+        pushStudentRow({ id, name, email, department, requestedMentorId });
       }
       continue;
     }
@@ -5238,7 +5955,7 @@ async function importRosterCsvText(text) {
         const isCol3Phone = /^[0-9+\-() ]{7,}$/.test(col3);
         const phone = (isCol3Phone ? col3 : col4).trim();
         const department = formatDepartmentLabel(isCol3Phone ? col4 : col3);
-        parsedMentors.push({ id, name, email: "", department, phone });
+        pushMentorRow({ id, name, email: "", department, phone });
       } else {
         let department = "";
         let requestedMentorId = "";
@@ -5248,7 +5965,7 @@ async function importRosterCsvText(text) {
         } else {
           requestedMentorId = (cols[3] || "").trim().toLowerCase();
         }
-        parsedStudents.push({ id, name, email: "", department, requestedMentorId });
+        pushStudentRow({ id, name, email: "", department, requestedMentorId });
       }
       continue;
     }
@@ -5258,7 +5975,7 @@ async function importRosterCsvText(text) {
     if (!id) continue;
     const name = cols[1] || id;
     if (activeImportRole === "mentors" && cols.length >= 4 && isValidMentorPhone(cols[3])) {
-      parsedMentors.push({
+      pushMentorRow({
         id,
         name,
         email: "",
@@ -5266,7 +5983,7 @@ async function importRosterCsvText(text) {
         phone: cols[3].trim()
       });
     } else if (cols.length >= 5) {
-      parsedStudents.push({
+      pushStudentRow({
         id,
         name,
         email: cols[2] || "",
@@ -5274,7 +5991,7 @@ async function importRosterCsvText(text) {
         requestedMentorId: (cols[4] || "").trim().toLowerCase()
       });
     } else if (cols.length >= 4) {
-      parsedStudents.push({
+      pushStudentRow({
         id,
         name,
         email: "",
@@ -5282,7 +5999,7 @@ async function importRosterCsvText(text) {
         requestedMentorId: (cols[3] || "").trim().toLowerCase()
       });
     } else {
-      parsedStudents.push({
+      pushStudentRow({
         id,
         name,
         email: "",
@@ -5292,38 +6009,61 @@ async function importRosterCsvText(text) {
     }
   }
 
+  const parsedMentors = Array.from(parsedMentorsById.values());
+  const parsedStudents = Array.from(parsedStudentsById.values());
+
   const departmentBreakdown = {};
   const mentorDepartmentsSet = new Set();
 
-  // Pass 1: Persist any mentors included in this CSV and build the active mentor map
+  // Pass 1: Persist mentors in Firestore writeBatch chunks (<= 400 writes/batch)
   let importedMentors = 0;
-  for (const m of parsedMentors) {
-    const deptLabel = formatDepartmentLabel(m.department);
-    const deptKey = normalizeDepartmentKey(deptLabel);
-    if (deptKey) {
-      mentorDepartmentsSet.add(deptKey);
-    }
-    const deptDisplay = deptLabel || t("unspecifiedDepartment");
-    if (isMentorCsvHeader) {
-      if (!departmentBreakdown[deptDisplay]) {
-        departmentBreakdown[deptDisplay] = { total: 0, assigned: 0, unassigned: 0 };
-      }
-      departmentBreakdown[deptDisplay].total++;
-    }
+  const MENTOR_BATCH_SIZE = 400;
+  for (let start = 0; start < parsedMentors.length; start += MENTOR_BATCH_SIZE) {
+    const chunk = parsedMentors.slice(start, start + MENTOR_BATCH_SIZE);
+    const batch = writeBatch(db);
+    const nowIso = new Date().toISOString();
 
-    await dbSetDoc("roster", m.id, {
-      role: "mentor",
-      name: m.name || m.id,
-      email: m.email || "",
-      department: deptLabel,
-      phone: m.phone || "",
-      mentorId: "",
-      updatedAt: new Date().toISOString()
+    chunk.forEach((m) => {
+      const deptLabel = formatDepartmentLabel(m.department);
+      const deptKey = normalizeDepartmentKey(deptLabel);
+      if (deptKey) {
+        mentorDepartmentsSet.add(deptKey);
+      }
+      const deptDisplay = deptLabel || t("unspecifiedDepartment");
+      if (isMentorCsvHeader) {
+        if (!departmentBreakdown[deptDisplay]) {
+          departmentBreakdown[deptDisplay] = { total: 0, assigned: 0, unassigned: 0 };
+        }
+        departmentBreakdown[deptDisplay].total++;
+      }
+
+      const payload = {
+        role: "mentor",
+        name: m.name || m.id,
+        email: m.email || "",
+        department: deptLabel,
+        phone: m.phone || "",
+        mentorId: "",
+        updatedAt: nowIso
+      };
+      batch.set(doc(db, "roster", m.id), payload, { merge: true });
+      scopedRosterCache.set(m.id.toLowerCase(), { ...payload, _id: m.id.toLowerCase() });
     });
-    importedMentors++;
+
+    await batch.commit();
+    importedMentors += chunk.length;
+    if (typeof onProgress === "function") {
+      onProgress({ phase: "mentors", done: importedMentors, total: parsedMentors.length });
+    }
   }
 
-  const currentRoster = await dbGetAll("roster");
+  const [currentRoster, existingChecklists] = await Promise.all([
+    dbGetAll("roster"),
+    parsedStudents.length > 0 ? dbGetAll("checklists") : Promise.resolve([])
+  ]);
+  const existingChecklistIdSet = new Set(
+    existingChecklists.map((c) => String(c?._id || "").trim().toLowerCase()).filter(Boolean)
+  );
   const mentorMap = new Map();
   const deptPools = new Map(); // deptKey -> Array<mentorObj>
   const rrPointers = new Map(); // deptKey -> round-robin index
@@ -5354,14 +6094,13 @@ async function importRosterCsvText(text) {
     return String(chosen._id).toLowerCase();
   };
 
-  // Pass 2: Allocate and persist students
+  // Pass 2: Allocate mentors and persist students in Firestore writeBatch chunks (200 students = 400 ops < 500 cap)
   let importedStudents = 0;
   let autoAssignedCount = 0;
   let explicitValidAssignedCount = 0;
   let unassignedFallbackCount = 0;
-  const departmentMismatchWarnings = [];
 
-  for (const stu of parsedStudents) {
+  const preparedStudents = parsedStudents.map((stu) => {
     const deptLabel = formatDepartmentLabel(stu.department);
     const deptKey = normalizeDepartmentKey(deptLabel);
     const deptDisplay = deptLabel || t("unspecifiedDepartment");
@@ -5430,31 +6169,55 @@ async function importRosterCsvText(text) {
       departmentBreakdown[deptDisplay].unassigned++;
     }
 
+    return { stu, deptLabel, finalMentorId };
+  });
+
+  const STUDENT_BATCH_SIZE = 200; // 200 * 2 docs = 400 writes (safely below Firestore's 500-op batch limit)
+  for (let start = 0; start < preparedStudents.length; start += STUDENT_BATCH_SIZE) {
+    const chunk = preparedStudents.slice(start, start + STUDENT_BATCH_SIZE);
+    const batch = writeBatch(db);
     const nowIso = new Date().toISOString();
-    await dbSetDoc("roster", stu.id, {
-      role: "student",
-      name: stu.name || stu.id,
-      email: stu.email || "",
-      department: deptLabel,
-      phone: "",
-      mentorId: finalMentorId,
-      updatedAt: nowIso
+
+    chunk.forEach(({ stu, deptLabel, finalMentorId }) => {
+      const rosterPayload = {
+        role: "student",
+        name: stu.name || stu.id,
+        email: stu.email || "",
+        department: deptLabel,
+        phone: "",
+        mentorId: finalMentorId,
+        updatedAt: nowIso
+      };
+      batch.set(doc(db, "roster", stu.id), rosterPayload, { merge: true });
+      scopedRosterCache.set(stu.id.toLowerCase(), { ...rosterPayload, _id: stu.id.toLowerCase() });
+
+      const stuIdLower = stu.id.toLowerCase();
+      if (!existingChecklistIdSet.has(stuIdLower)) {
+        batch.set(
+          doc(db, "checklists", stu.id),
+          {
+            name: stu.name || stu.id,
+            role: "student",
+            mentorId: finalMentorId,
+            tasks: {},
+            taskDocs: {},
+            arc_received: false,
+            arcReceivedAt: null,
+            createdAt: nowIso
+          },
+          { merge: true }
+        );
+        existingChecklistIdSet.add(stuIdLower);
+      } else {
+        batch.set(doc(db, "checklists", stu.id), { mentorId: finalMentorId }, { merge: true });
+      }
     });
 
-    const existingCl = await dbGetDoc("checklists", stu.id);
-    if (!existingCl) {
-      await dbSetDoc("checklists", stu.id, {
-        name: stu.name || stu.id,
-        role: "student",
-        mentorId: finalMentorId,
-        tasks: {},
-        taskDocs: {},
-        createdAt: nowIso
-      });
-    } else {
-      await dbSetDoc("checklists", stu.id, { mentorId: finalMentorId });
+    await batch.commit();
+    importedStudents += chunk.length;
+    if (typeof onProgress === "function") {
+      onProgress({ phase: "students", done: importedStudents, total: preparedStudents.length });
     }
-    importedStudents++;
   }
 
   const detectedRole =
@@ -5471,10 +6234,20 @@ async function importRosterCsvText(text) {
           assigned: autoAssignedCount
         });
 
+  const importedIds = Array.from(
+    new Set(
+      [
+        ...parsedMentors.map((m) => String(m.id || "").trim().toLowerCase()),
+        ...preparedStudents.map(({ stu }) => String(stu.id || "").trim().toLowerCase())
+      ].filter(Boolean)
+    )
+  );
+
   const summary = {
     detectedRole,
     importedStudents,
     importedMentors,
+    importedIds,
     mentorDepartmentsCount,
     autoAssignedCount,
     explicitValidAssignedCount,
@@ -5502,13 +6275,34 @@ document.getElementById("import-role-btn-mentors")?.addEventListener("click", ()
   document.getElementById(id)?.addEventListener("click", closeCsvImportFeedbackModal);
 });
 
+document.getElementById("btn-csv-provision-accounts")?.addEventListener("click", async (e) => {
+  const targetIds = [...pendingCsvProvisionIds];
+  const btn = e.currentTarget;
+  closeCsvImportFeedbackModal();
+  if (targetIds.length > 0) {
+    await runAdminCredentialsAction({
+      fnName: "provisionAccounts",
+      payload: { ids: targetIds },
+      mode: "provision",
+      triggerBtn: btn,
+      busyKey: "provisioningAccountsBtnBusy"
+    });
+  }
+});
+
 syncImportRosterCardUI();
 
+let isCsvImportRunning = false;
+
 document.getElementById("btn-import-csv")?.addEventListener("click", () => {
-  document.getElementById("roster-csv-input")?.click();
+  if (!isCsvImportRunning) {
+    document.getElementById("roster-csv-input")?.click();
+  }
 });
 document.getElementById("csv-drag-drop-zone")?.addEventListener("click", () => {
-  document.getElementById("roster-csv-input")?.click();
+  if (!isCsvImportRunning) {
+    document.getElementById("roster-csv-input")?.click();
+  }
 });
 
 const csvDropZone = document.getElementById("csv-drag-drop-zone");
@@ -5535,9 +6329,21 @@ document.getElementById("roster-csv-input")?.addEventListener("change", async (e
 });
 
 async function processRosterCsvFile(file) {
+  if (isCsvImportRunning) return;
+  isCsvImportRunning = true;
+  const importBtn = document.getElementById("btn-import-csv");
+  const prevBtnHtml = importBtn ? importBtn.innerHTML : "";
+  if (importBtn) importBtn.disabled = true;
+
   try {
     const text = await file.text();
-    const summary = await importRosterCsvText(text);
+    const summary = await importRosterCsvText(text, {
+      onProgress: ({ done, total }) => {
+        if (importBtn) {
+          importBtn.textContent = t("csvImportingProgress", { done, total });
+        }
+      }
+    });
 
     setImportRosterRole(summary.detectedRole);
     await loadAdminDashboard();
@@ -5550,8 +6356,15 @@ async function processRosterCsvFile(file) {
       showToast(t("toastCsvImportCompleteTitle"), summary.confirmationMessage, "success");
     }
   } catch (err) {
+    console.error("[CSV Import] failed:", err);
     if (!err?._syncToastShown) {
       showToast(t("toastCsvImportErrorTitle"), err.message || t("toastCsvImportErrorMsg"), "error");
+    }
+  } finally {
+    isCsvImportRunning = false;
+    if (importBtn) {
+      importBtn.disabled = false;
+      importBtn.innerHTML = prevBtnHtml;
     }
   }
 }
@@ -5609,9 +6422,7 @@ document.getElementById("btn-export-csv")?.addEventListener("click", () => {
     const cl = adminChecklistsMap[s._id] || { tasks: {}, taskDocs: {} };
     const doneCount = CORE_TASKS.filter((k) => Boolean(cl.tasks?.[k])).length;
     const pct = Math.round((doneCount / CORE_TASKS.length) * 100);
-    const arcSt = !FILES_ENABLED
-      ? cl.arcStatus || (cl.tasks?.arc ? "received" : "no_answer")
-      : cl.taskDocs?.arc?.status || (cl.tasks?.arc ? "completed" : "pending");
+    const arcSt = isStudentArcReceived(cl) ? "received" : "not_received";
     const exportedMentorId = isStudentUnassigned(s, activeMentorIdSet) ? "" : s.mentorId || "";
     rows.push([
       "student",
@@ -6448,7 +7259,7 @@ async function dispatchWarningToUnsubmittedMentors(monthKey) {
 }
 
 // Export Grouped PDFs (Scoped to Selected Month if viewing a month, or Active Checked Months if at Semester Overview)
-document.getElementById("btn-export-mentor-pdfs")?.addEventListener("click", () => {
+document.getElementById("btn-export-mentor-pdfs")?.addEventListener("click", async () => {
   if (!FILES_ENABLED) return;
   const checkedMonths = getActiveCheckedMonthsForSemester(
     adminSelectedSemester,
@@ -6462,35 +7273,47 @@ document.getElementById("btn-export-mentor-pdfs")?.addEventListener("click", () 
     return checkedMonths.includes(rep.month);
   });
 
-  const downloadableFiles = [];
+  const candidates = [];
   matchingReports.forEach((rep) => {
     const files = Array.isArray(rep.files) ? rep.files : [];
     files.forEach((f, idx) => {
-      if (f && f.dataUrl) {
+      if (hasStoredFile(f)) {
         const safeMentor = String(rep.mentorName || rep.mentorId || "Mentor").replace(/[^a-zA-Z0-9_-]/g, "_");
         const safeMonth = String(rep.month || "Month").replace(/[^a-zA-Z0-9_-]/g, "_");
         const origName = f.name || `Session_${idx + 1}.pdf`;
-        downloadableFiles.push({
-          dataUrl: f.dataUrl,
+        candidates.push({
+          fileEntry: f,
           downloadName: `${safeMentor}_${safeMonth}_Session${idx + 1}_${origName}`
         });
       }
     });
   });
 
-  if (downloadableFiles.length === 0) {
+  if (candidates.length === 0) {
     showToast(t("toastNoPdfsToExportTitle"), t("toastNoPdfsToExportMsg"), "info");
+    return;
+  }
+
+  const downloadableFiles = [];
+  for (const item of candidates) {
+    try {
+      const url = await resolveFileObjectUrl(item.fileEntry, "application/pdf");
+      if (url) {
+        downloadableFiles.push({ url, downloadName: item.downloadName });
+      }
+    } catch (err) {
+      console.warn(`[Storage] Export PDF failed for ${item.downloadName}:`, err?.code, err?.message);
+    }
+  }
+
+  if (downloadableFiles.length === 0) {
+    showToast(t("toastNoPdfsToExportTitle"), t("toastNoPdfsToExportMsg"), "error");
     return;
   }
 
   downloadableFiles.forEach((item, index) => {
     setTimeout(() => {
-      const a = document.createElement("a");
-      a.href = item.dataUrl;
-      a.download = item.downloadName;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      triggerDownloadFromUrl(item.url, item.downloadName);
     }, index * 180);
   });
 
@@ -6519,9 +7342,6 @@ async function openMentorMonthSubmissionModal(mentorId, monthKey) {
   const body = document.getElementById("report-detail-body");
   const footer = document.getElementById("report-detail-footer");
   if (!modal || !body || !footer) return;
-
-  // Ensure any file in IndexedDB Vault is hydrated before rendering
-  await hydrateReportsWithVaultFiles(adminReportsList);
 
   const allMentors = buildUnifiedMentorDirectory();
   const mentorObj = allMentors.find((m) => String(m.id).toLowerCase() === String(mentorId).toLowerCase()) || {
@@ -6606,7 +7426,7 @@ async function openMentorMonthSubmissionModal(mentorId, monthKey) {
         ? fileEntry.uploadedAt.slice(0, 19).replace("T", " ")
         : t("recentlyLabel");
       const sizeStr = formatFileSizeShort(fileEntry.size);
-      const hasData = Boolean(fileEntry.dataUrl);
+      const hasData = hasStoredFile(fileEntry);
 
       return `
         <div class="session-file-slot-card uploaded">
@@ -6657,14 +7477,14 @@ async function openMentorMonthSubmissionModal(mentorId, monthKey) {
             </button>
             ${
               hasData
-                ? `<a
-                    href="${fileEntry.dataUrl}"
-                    download="${escapeHtml(`Session_${sessionNumInMonth}_${fileEntry.name}`)}"
+                ? `<button
+                    type="button"
                     class="btn-secondary-action"
-                    style="padding: 6px 12px; font-size: 12px; text-decoration: none;"
+                    style="padding: 6px 12px; font-size: 12px;"
+                    data-download-slot="${slotIdx}"
                   >
                     ${escapeHtml(t("btnDownloadShort"))}
-                  </a>`
+                  </button>`
                 : ""
             }
           </div>
@@ -6776,44 +7596,91 @@ async function openMentorMonthSubmissionModal(mentorId, monthKey) {
     });
   });
 
-  // View PDF handler (Renders inline iframe via safe Blob URL + button to open in full browser tab)
+  // View PDF handler (Resolves Storage or legacy dataUrl via Blob URL + inline iframe)
   body.querySelectorAll("[data-preview-slot]").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       const idx = Number(btn.getAttribute("data-preview-slot"));
       const fileEntry = agg.files[idx];
-      if (!fileEntry?.dataUrl) return;
+      if (!hasStoredFile(fileEntry)) return;
 
-      const blobUrl = createSafePdfBlobUrl(fileEntry.dataUrl);
       const viewerContainer = document.getElementById("report-inline-pdf-viewer");
       if (viewerContainer) {
         viewerContainer.style.display = "block";
         viewerContainer.innerHTML = `
-          <div class="inline-pdf-preview-box">
-            <div class="inline-pdf-preview-header">
-              <span>📄 ${escapeHtml(
-                t("sessionFileLabel", { num: idx + 1, name: fileEntry.name })
-              )}</span>
-              <div style="display: flex; align-items: center; gap: 8px;">
-                <a href="${blobUrl}" target="_blank" rel="noopener" class="btn-table-action" style="padding: 3px 10px; font-size: 11.5px; text-decoration: none; background: #fff; color: #0f172a;">${escapeHtml(
-                  t("btnOpenFullTab")
-                )}</a>
-                <button type="button" id="btn-close-inline-pdf" class="btn-table-action" style="padding: 3px 8px; font-size: 11.5px; background: #334155; color: #fff; border-color: #475569;">${escapeHtml(
-                  t("btnHidePreview")
-                )}</button>
-              </div>
-            </div>
-            <iframe src="${blobUrl}" style="width: 100%; height: 420px; border: none; background: #fff;" title="${escapeHtml(
-              t("sessionPdfPreviewTitle")
-            )}"></iframe>
+          <div style="padding: 16px; text-align: center; color: #64748b; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
+            ${escapeHtml(t("loadingDocumentPreview"))}
           </div>
         `;
-        viewerContainer.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        document.getElementById("btn-close-inline-pdf")?.addEventListener("click", () => {
-          viewerContainer.style.display = "none";
-          viewerContainer.innerHTML = "";
-        });
-      } else {
-        window.open(blobUrl, "_blank", "noopener");
+      }
+
+      try {
+        const blobUrl = await resolveFileObjectUrl(fileEntry, "application/pdf");
+        if (!blobUrl) {
+          showToast(t("syncErrorTitle"), t("noStoragePdfToView"), "error");
+          if (viewerContainer) viewerContainer.style.display = "none";
+          return;
+        }
+        if (viewerContainer) {
+          viewerContainer.style.display = "block";
+          viewerContainer.innerHTML = `
+            <div class="inline-pdf-preview-box">
+              <div class="inline-pdf-preview-header">
+                <span>📄 ${escapeHtml(
+                  t("sessionFileLabel", { num: idx + 1, name: fileEntry.name })
+                )}</span>
+                <div style="display: flex; align-items: center; gap: 8px;">
+                  <a href="${escapeHtml(blobUrl)}" target="_blank" rel="noopener" class="btn-table-action" style="padding: 3px 10px; font-size: 11.5px; text-decoration: none; background: #fff; color: #0f172a;">${escapeHtml(
+                    t("btnOpenFullTab")
+                  )}</a>
+                  <button type="button" id="btn-close-inline-pdf" class="btn-table-action" style="padding: 3px 8px; font-size: 11.5px; background: #334155; color: #fff; border-color: #475569;">${escapeHtml(
+                    t("btnHidePreview")
+                  )}</button>
+                </div>
+              </div>
+              <iframe src="${escapeHtml(blobUrl)}" style="width: 100%; height: 420px; border: none; background: #fff;" title="${escapeHtml(
+                t("sessionPdfPreviewTitle")
+              )}"></iframe>
+            </div>
+          `;
+          viewerContainer.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          document.getElementById("btn-close-inline-pdf")?.addEventListener("click", () => {
+            viewerContainer.style.display = "none";
+            viewerContainer.innerHTML = "";
+          });
+        } else {
+          window.open(blobUrl, "_blank", "noopener");
+        }
+      } catch (err) {
+        console.error("[Storage] Admin report PDF preview failed:", err?.code, err?.message, err);
+        if (viewerContainer) viewerContainer.style.display = "none";
+        showToast(
+          t("syncErrorTitle"),
+          t("filePreviewLoadFailed", { code: err?.code || err?.message || "unknown" }),
+          "error"
+        );
+      }
+    });
+  });
+
+  body.querySelectorAll("[data-download-slot]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const idx = Number(btn.getAttribute("data-download-slot"));
+      const fileEntry = agg.files[idx];
+      if (!hasStoredFile(fileEntry)) return;
+      try {
+        const fileUrl = await resolveFileObjectUrl(fileEntry, "application/pdf");
+        if (!fileUrl) {
+          showToast(t("syncErrorTitle"), t("noStoragePdfToView"), "error");
+          return;
+        }
+        triggerDownloadFromUrl(fileUrl, `Session_${idx + 1}_${fileEntry.name || "report.pdf"}`);
+      } catch (err) {
+        console.error("[Storage] Admin report PDF download failed:", err?.code, err?.message, err);
+        showToast(
+          t("syncErrorTitle"),
+          t("filePreviewLoadFailed", { code: err?.code || err?.message || "unknown" }),
+          "error"
+        );
       }
     });
   });
@@ -6896,67 +7763,6 @@ function updateAdminDeadlinePreviewUI(rawDeadlineValue, rawCustomMessage) {
   `;
 }
 
-function renderAdminReportingMonthsCheckboxes() {
-  const container = document.getElementById("admin-reporting-months-checkboxes");
-  const previewValEl = document.getElementById("admin-reporting-months-preview-val");
-  const semSelect = document.getElementById("admin-reporting-semester-select");
-  const yrInput = document.getElementById("admin-reporting-year-input");
-  if (!container) return;
-
-  const semVal = semSelect?.value === "spring" ? "spring" : "fall";
-  const yrVal = Number(yrInput?.value) || INITIAL_DEFAULT_CYCLE.academicYear;
-  const semesterDefaultFour = getDefaultReportingMonthsForSemester(semVal, yrVal);
-  const semesterSix = getSemesterMonths(semVal, yrVal);
-
-  const candidateSet = new Set([
-    ...semesterDefaultFour,
-    ...semesterSix,
-    ...normalizeReportingMonthsList(adminDraftReportingMonths)
-  ]);
-  const candidateMonths = Array.from(candidateSet).sort((a, b) => a.localeCompare(b));
-  const selectedSet = new Set(normalizeReportingMonthsList(adminDraftReportingMonths));
-
-  container.innerHTML = candidateMonths
-    .map((mk) => {
-      const isChecked = selectedSet.has(mk);
-      const calName = getCalendarMonthShortName(mk);
-      return `
-        <label class="month-check-option ${isChecked ? "checked" : ""}" style="padding: 6px 10px; font-size: 12px;">
-          <span class="month-check-left">
-            <input
-              type="checkbox"
-              data-admin-reporting-month-cb="${escapeHtml(mk)}"
-              ${isChecked ? "checked" : ""}
-            />
-            <span class="month-check-label-text">
-              <span class="month-check-name">${escapeHtml(mk)} (${escapeHtml(calName)})</span>
-            </span>
-          </span>
-        </label>
-      `;
-    })
-    .join("");
-
-  container.querySelectorAll("[data-admin-reporting-month-cb]").forEach((cb) => {
-    cb.addEventListener("change", () => {
-      const mk = cb.getAttribute("data-admin-reporting-month-cb");
-      const nextSet = new Set(normalizeReportingMonthsList(adminDraftReportingMonths));
-      if (cb.checked) {
-        nextSet.add(mk);
-      } else {
-        nextSet.delete(mk);
-      }
-      adminDraftReportingMonths = normalizeReportingMonthsList(Array.from(nextSet));
-      renderAdminReportingMonthsCheckboxes();
-    });
-  });
-
-  if (previewValEl) {
-    const normalized = normalizeReportingMonthsList(adminDraftReportingMonths);
-    previewValEl.textContent = normalized.length > 0 ? normalized.join(", ") : "—";
-  }
-}
-
 function renderAdminSettingsPanel() {
   const deadlineInput = document.getElementById("admin-arc-deadline-input");
   const customMsgInput = document.getElementById("admin-arc-custom-message-input");
@@ -6977,29 +7783,7 @@ function renderAdminSettingsPanel() {
     customMsgInput?.value ?? savedTemplate
   );
 
-  // Populate Reporting Cycle Months Settings Card
-  const semSelect = document.getElementById("admin-reporting-semester-select");
-  const yrInput = document.getElementById("admin-reporting-year-input");
-  const configuredMonths = getConfiguredReportingMonths();
-  const inferred = inferSemesterAndYearFromMonth(configuredMonths[0]);
-  const activeSem =
-    portalConfigCache?.reportingSemester === "spring" || portalConfigCache?.reportingSemester === "fall"
-      ? portalConfigCache.reportingSemester
-      : inferred.semester;
-  const activeYr = Number(portalConfigCache?.reportingAcademicYear) || inferred.year;
-
-  if (semSelect && document.activeElement !== semSelect) {
-    semSelect.value = activeSem;
-  }
-  if (yrInput && document.activeElement !== yrInput) {
-    yrInput.value = String(activeYr);
-  }
-  if (!Array.isArray(adminDraftReportingMonths) || adminDraftReportingMonths.length === 0) {
-    adminDraftReportingMonths = [...configuredMonths];
-  }
-  renderAdminReportingMonthsCheckboxes();
-
-  // Populate Step 6 ARC Distribution Date & Office Pick-Up Info Card
+  // Populate ARC Distribution Date & Office Pick-Up Info Card
   const distDateInput = document.getElementById("admin-arc-distribution-date-input");
   const officeNameInput = document.getElementById("admin-office-name-input");
   const officeAddressInput = document.getElementById("admin-office-address-input");
@@ -7019,118 +7803,9 @@ function renderAdminSettingsPanel() {
   }
 }
 
-function applyReportingSemesterPresetFromControls() {
-  const semSelect = document.getElementById("admin-reporting-semester-select");
-  const yrInput = document.getElementById("admin-reporting-year-input");
-  const semVal = semSelect?.value === "spring" ? "spring" : "fall";
-  const yrVal = Number(yrInput?.value) || INITIAL_DEFAULT_CYCLE.academicYear;
-  adminDraftReportingMonths = getDefaultReportingMonthsForSemester(semVal, yrVal);
-  renderAdminReportingMonthsCheckboxes();
-}
-
-document.getElementById("admin-reporting-semester-select")?.addEventListener("change", () => {
-  applyReportingSemesterPresetFromControls();
-});
-
-document.getElementById("admin-reporting-year-input")?.addEventListener("change", () => {
-  applyReportingSemesterPresetFromControls();
-});
-
-document.getElementById("btn-reporting-current-semester-default")?.addEventListener("click", () => {
-  const currentDefault = computeDefaultReportingCycle();
-  const semSelect = document.getElementById("admin-reporting-semester-select");
-  const yrInput = document.getElementById("admin-reporting-year-input");
-  if (semSelect) semSelect.value = currentDefault.semester;
-  if (yrInput) yrInput.value = String(currentDefault.academicYear);
-  adminDraftReportingMonths = [...currentDefault.reportingMonths];
-  renderAdminReportingMonthsCheckboxes();
-  const semLabel = `${getSemesterDefinition(currentDefault.semester).label} ${currentDefault.academicYear}`;
-  showToast(
-    t("toastReportingDefaultsRestoredTitle"),
-    t("toastReportingDefaultsRestoredMsg", {
-      semester: semLabel,
-      months: currentDefault.reportingMonths.join(", ")
-    }),
-    "info"
-  );
-});
-
-document.getElementById("btn-add-reporting-month")?.addEventListener("click", () => {
-  const customInput = document.getElementById("admin-reporting-custom-month-input");
-  const rawMonth = String(customInput?.value || "").trim();
-  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(rawMonth)) {
-    showToast(
-      t("toastInvalidReportingMonthTitle"),
-      t("toastInvalidReportingMonthMsg"),
-      "error"
-    );
-    return;
-  }
-  const nextSet = new Set(normalizeReportingMonthsList(adminDraftReportingMonths));
-  nextSet.add(rawMonth);
-  adminDraftReportingMonths = normalizeReportingMonthsList(Array.from(nextSet));
-  if (customInput) customInput.value = "";
-  renderAdminReportingMonthsCheckboxes();
-});
-
-document.getElementById("btn-save-reporting-months")?.addEventListener("click", async () => {
-  const normalizedMonths = normalizeReportingMonthsList(adminDraftReportingMonths);
-  if (normalizedMonths.length === 0) {
-    showToast(
-      t("toastSelectAtLeastOneMonthTitle"),
-      t("toastSelectAtLeastOneMonthMsg"),
-      "error"
-    );
-    return;
-  }
-
-  const semSelect = document.getElementById("admin-reporting-semester-select");
-  const yrInput = document.getElementById("admin-reporting-year-input");
-  const inferred = inferSemesterAndYearFromMonth(normalizedMonths[0]);
-  const reportingSemester =
-    semSelect?.value === "spring" || semSelect?.value === "fall"
-      ? semSelect.value
-      : inferred.semester;
-  const reportingAcademicYear = Number(yrInput?.value) || inferred.year;
-  const blockKey = getSemesterBlockKey(reportingSemester, reportingAcademicYear);
-
-  const performSaveReportingMonths = async () => {
-    const saveBtn = document.getElementById("btn-save-reporting-months");
-    if (saveBtn) saveBtn.disabled = true;
-    try {
-      const nextActiveBySemester = {
-        ...(portalConfigCache?.activeSemesterMonths || {}),
-        ...adminActiveMonthsBySemester,
-        [blockKey]: normalizedMonths
-      };
-      await savePortalConfig(
-        {
-          reportingMonths: normalizedMonths,
-          reportingSemester,
-          reportingAcademicYear,
-          activeSemesterMonths: nextActiveBySemester
-        },
-        { onRetry: performSaveReportingMonths }
-      );
-      adminActiveMonthsBySemester = nextActiveBySemester;
-      adminSelectedSemester = reportingSemester;
-      adminSelectedAcademicYear = reportingAcademicYear;
-      if (adminSelectedReportMonth && !normalizedMonths.includes(adminSelectedReportMonth)) {
-        adminSelectedReportMonth = null;
-      }
-      renderAdminAll();
-      showToast(
-        t("toastReportingMonthsSavedTitle"),
-        t("toastReportingMonthsSavedMsg", { months: normalizedMonths.join(", ") }),
-        "success"
-      );
-    } catch (_) {
-    } finally {
-      if (saveBtn) saveBtn.disabled = false;
-    }
-  };
-
-  await performSaveReportingMonths();
+document.getElementById("btn-close-admin-settings")?.addEventListener("click", () => {
+  isAdminSettingsOpen = false;
+  syncAdminSettingsVisibility(false);
 });
 
 document.getElementById("admin-arc-deadline-input")?.addEventListener("input", (e) => {
@@ -7418,8 +8093,9 @@ async function renderAnnouncementsForStudentAndMentor() {
 
 // ============================================================
 // 9. DOCUMENT PROOF PREVIEW & VERIFICATION MODAL
-// ============================================================
-function openDocumentModal({ studentId, studentName, taskId, docInfo, viewerRole }) {
+let docModalLoadSeq = 0;
+
+async function openDocumentModal({ studentId, studentName, taskId, docInfo, viewerRole }) {
   if (!FILES_ENABLED) return;
   const modal = document.getElementById("doc-modal");
   const studentEl = document.getElementById("doc-modal-student");
@@ -7434,36 +8110,60 @@ function openDocumentModal({ studentId, studentName, taskId, docInfo, viewerRole
 
   if (!modal || !previewEl || !actionsEl) return;
 
+  const loadSeq = ++docModalLoadSeq;
+
   if (studentEl) studentEl.textContent = `${studentName} (${studentId})`;
   if (taskEl) taskEl.textContent = getTaskLabel(taskId);
 
-  const st = docInfo.status || "pending";
+  const st = docInfo?.status || "pending";
   if (badgeEl) {
     badgeEl.className = `status-pill-badge ${st}`;
     badgeEl.textContent =
       st === "approved" ? t("statusApproved") : st === "rejected" ? t("statusRejected") : t("statusPending");
   }
 
-  // Render preview (Image or PDF)
   const isPdf =
-    String(docInfo.fileType || "").includes("pdf") ||
-    String(docInfo.fileName || "").toLowerCase().endsWith(".pdf") ||
-    String(docInfo.dataUrl || "").startsWith("data:application/pdf");
+    String(docInfo?.contentType || docInfo?.fileType || "").toLowerCase().includes("pdf") ||
+    String(docInfo?.fileName || "").toLowerCase().endsWith(".pdf") ||
+    String(docInfo?.dataUrl || "").startsWith("data:application/pdf");
 
-  if (isPdf) {
-    previewEl.innerHTML = `
-      <div style="padding: 16px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
-        <p style="margin: 0 0 10px; font-weight: 600;">📄 ${escapeHtml(docInfo.fileName || "Document.pdf")}</p>
-        <a href="${docInfo.dataUrl}" download="${escapeHtml(docInfo.fileName || "proof.pdf")}" class="btn-primary-action" style="display: inline-block; text-decoration: none;">${escapeHtml(
-          t("btnDownloadOpenPdf")
-        )}</a>
-      </div>
-    `;
-  } else {
-    previewEl.innerHTML = `
-      <img src="${docInfo.dataUrl}" alt="${escapeHtml(t("docModalTitle"))}" style="max-width: 100%; max-height: 280px; border-radius: 8px; border: 1px solid #e2e8f0;" />
-    `;
-  }
+  previewEl.innerHTML = `
+    <div style="padding: 16px; text-align: center; color: #64748b; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
+      ${escapeHtml(t("loadingDocumentPreview"))}
+    </div>
+  `;
+
+  resolveFileObjectUrl(docInfo, isPdf ? "application/pdf" : docInfo?.contentType || docInfo?.fileType || "image/png")
+    .then((fileUrl) => {
+      if (loadSeq !== docModalLoadSeq) return;
+      if (!fileUrl) {
+        previewEl.innerHTML = `<div style="padding: 16px; color: #b91c1c;">${escapeHtml(t("noStoragePdfToView"))}</div>`;
+        return;
+      }
+      if (isPdf) {
+        previewEl.innerHTML = `
+          <div style="padding: 16px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
+            <p style="margin: 0 0 10px; font-weight: 600;">📄 ${escapeHtml(docInfo?.fileName || "Document.pdf")}</p>
+            <a href="${escapeHtml(fileUrl)}" download="${escapeHtml(docInfo?.fileName || "proof.pdf")}" target="_blank" rel="noopener" class="btn-primary-action" style="display: inline-block; text-decoration: none;">${escapeHtml(
+              t("btnDownloadOpenPdf")
+            )}</a>
+          </div>
+        `;
+      } else {
+        previewEl.innerHTML = `
+          <img src="${escapeHtml(fileUrl)}" alt="${escapeHtml(t("docModalTitle"))}" style="max-width: 100%; max-height: 280px; border-radius: 8px; border: 1px solid #e2e8f0;" />
+        `;
+      }
+    })
+    .catch((err) => {
+      console.error("[Storage] openDocumentModal preview failed:", err?.code, err?.message, err);
+      if (loadSeq !== docModalLoadSeq) return;
+      previewEl.innerHTML = `
+        <div style="padding: 14px; color: #b91c1c; background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px;">
+          ${escapeHtml(t("filePreviewLoadFailed", { code: err?.code || err?.message || "unknown" }))}
+        </div>
+      `;
+    });
 
   if (noteRow && noteText) {
     if (docInfo.note) {
@@ -7474,10 +8174,8 @@ function openDocumentModal({ studentId, studentName, taskId, docInfo, viewerRole
     }
   }
 
-  // Strictly enforce: ARC proof can ONLY be reviewed by Admin; Non-ARC proofs by Mentor or Admin
-  const canVerify =
-    (taskId === "arc" && viewerRole === "admin") ||
-    (taskId !== "arc" && (viewerRole === "mentor" || viewerRole === "admin"));
+  // Non-ARC proofs can be reviewed by Mentor or Admin; manual ARC proof review workflow is retired
+  const canVerify = taskId !== "arc" && (viewerRole === "mentor" || viewerRole === "admin");
 
   if (reviewerSection) {
     reviewerSection.style.display = canVerify ? "block" : "none";
@@ -7596,37 +8294,60 @@ function getChatChannelId(idA, idB) {
   return [a, b].sort().join("__");
 }
 
-async function markChannelMessagesAsRead(channelId) {
+async function markChannelMessagesAsRead(channelId, minWatermark = "") {
   const myKey = getMyChatKey();
   if (!myKey || !channelId) return;
 
-  const chatDoc = await dbGetDoc("chats", channelId);
-  if (!chatDoc || !Array.isArray(chatDoc.messages)) return;
+  const channelLower = String(channelId).toLowerCase();
+  const chatDoc =
+    getLatestSnapshotChatDoc(channelId) ||
+    (await dbGetDoc("chats", String(channelId), { silent: true }));
+  if (!chatDoc) return;
 
-  let changed = false;
-  const updatedMessages = chatDoc.messages.map((m) => {
-    const senderLower = String(m.senderId || "").toLowerCase();
-    if (senderLower !== myKey) {
-      const readBy = Array.isArray(m.readBy) ? [...m.readBy] : [];
-      if (!readBy.includes(myKey)) {
-        readBy.push(myKey);
-        changed = true;
-        return { ...m, readBy };
-      }
-    }
-    return m;
-  });
+  const activeLatest =
+    activeChannelSubscribedId === channelLower && activeChannelMessages.length > 0
+      ? String(activeChannelMessages[activeChannelMessages.length - 1]?.sentAt || "")
+      : "";
 
-  if (changed) {
-    await dbSetDoc(
-      "chats",
-      channelId,
-      {
-        ...chatDoc,
-        messages: updatedMessages
-      },
-      true,
-      { onRetry: () => markChannelMessagesAsRead(channelId) }
+  const candidates = [
+    new Date().toISOString(),
+    String(chatDoc.lastMessageAt || ""),
+    activeLatest,
+    String(minWatermark || "")
+  ].filter(Boolean);
+  const watermark = candidates.sort().pop() || new Date().toISOString();
+
+  optimisticChannelReadAt.set(channelLower, watermark);
+
+  const existingDocReadAt =
+    chatDoc.lastReadAt && typeof chatDoc.lastReadAt === "object"
+      ? String(chatDoc.lastReadAt[myKey] || "")
+      : "";
+  if (
+    existingDocReadAt &&
+    (!chatDoc.lastMessageAt || existingDocReadAt >= String(chatDoc.lastMessageAt)) &&
+    (!activeLatest || existingDocReadAt >= activeLatest) &&
+    (!minWatermark || existingDocReadAt >= String(minWatermark))
+  ) {
+    return;
+  }
+
+  // Un-migrated legacy docs cannot pass strict parent-only rules until migrateLegacyChats strips messages[]
+  if ("messages" in chatDoc) {
+    return;
+  }
+
+  try {
+    await updateDoc(doc(db, "chats", String(channelId)), {
+      [`lastReadAt.${myKey}`]: watermark,
+      updatedAt: watermark
+    });
+  } catch (err) {
+    console.error(
+      `[Messenger] markChannelMessagesAsRead(${channelId}) failed:`,
+      err?.code || "unknown",
+      err?.message || err,
+      err
     );
   }
 }
@@ -7655,38 +8376,349 @@ function saveLocalPushedUrgentId(alertId) {
   pushedUrgentIdsInMemory.add(alertId);
 }
 
-function syncPushPermissionBannerUI() {
-  const bar = document.getElementById("browser-push-permission-bar");
-  if (!bar) return;
-  if (typeof window !== "undefined" && "Notification" in window && window.Notification.permission === "default") {
-    bar.style.display = "flex";
-  } else {
-    bar.style.display = "none";
+let swRegistrationCache = null;
+let mobileAlertsBannerDismissed = false;
+
+function isIosDevice() {
+  if (typeof navigator === "undefined") return false;
+  return /iphone|ipad|ipod/i.test(navigator.userAgent || "");
+}
+
+function isRunningStandalonePwa() {
+  if (typeof window === "undefined") return false;
+  return Boolean(
+    window.matchMedia?.("(display-mode: standalone)")?.matches || window.navigator?.standalone === true
+  );
+}
+
+async function registerKsuServiceWorker() {
+  if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return null;
+  if (swRegistrationCache) return swRegistrationCache;
+  try {
+    const reg = await navigator.serviceWorker.register("sw.js", {
+      scope: "./",
+      updateViaCache: "none"
+    });
+    swRegistrationCache = reg;
+    try {
+      reg.update().catch(() => {});
+    } catch (_) {}
+    return reg;
+  } catch (_) {
+    return null;
   }
+}
+
+async function getActiveSwRegistration() {
+  if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return null;
+  if (swRegistrationCache) return swRegistrationCache;
+  try {
+    const existing = await navigator.serviceWorker.getRegistration();
+    if (existing) {
+      swRegistrationCache = existing;
+      return existing;
+    }
+  } catch (_) {}
+  return await registerKsuServiceWorker();
+}
+
+function syncPushPermissionBannerUI() {
+  const bellPermBar = document.getElementById("browser-push-permission-bar");
+  const bellPermText = document.getElementById("browser-push-permission-text");
+  const bellActiveBar = document.getElementById("browser-push-active-bar");
+  const ctaBanner = document.getElementById("mobile-alerts-cta-banner");
+  const ctaBannerText = document.getElementById("mobile-alerts-cta-text");
+  const mobileDrawerBtn = document.getElementById("btn-mobile-enable-alerts");
+
+  const hasNotificationApi = typeof window !== "undefined" && "Notification" in window;
+  const perm = hasNotificationApi ? window.Notification.permission : "unsupported";
+  const needsIosInstall = isIosDevice() && !isRunningStandalonePwa() && !hasNotificationApi;
+  const isGranted = perm === "granted";
+  const promptKey = needsIosInstall ? "enablePushPromptIosHomeScreen" : "enablePushPrompt";
+
+  if (bellPermText) bellPermText.textContent = t(promptKey);
+  if (ctaBannerText) ctaBannerText.textContent = t(promptKey);
+
+  if (bellPermBar) {
+    bellPermBar.style.display = !isGranted && (perm === "default" || needsIosInstall) ? "flex" : "none";
+  }
+  if (bellActiveBar) {
+    bellActiveBar.style.display = isGranted ? "flex" : "none";
+  }
+  if (ctaBanner) {
+    const showTopCta =
+      Boolean(currentRole) &&
+      !mobileAlertsBannerDismissed &&
+      !isGranted &&
+      (perm === "default" || needsIosInstall);
+    ctaBanner.style.display = showTopCta ? "flex" : "none";
+  }
+  if (mobileDrawerBtn) {
+    if (!hasNotificationApi && !needsIosInstall) {
+      mobileDrawerBtn.style.display = "none";
+    } else {
+      mobileDrawerBtn.style.display = "";
+      mobileDrawerBtn.textContent = isGranted ? t("mobileAlertsActiveLabel") : t("btnEnableMobileAlerts");
+    }
+  }
+}
+
+function getCurrentUserSettingsDocId() {
+  if (!currentRole || !currentUserId) return "";
+  return currentRole === "admin"
+    ? auth.currentUser?.uid || String(currentUserId)
+    : String(currentUserId).toLowerCase();
+}
+
+function mergeFcmTokenList(existingTokens, newToken, maxDevices = 5) {
+  const list = Array.isArray(existingTokens) ? existingTokens : [];
+  const cleaned = [];
+  const seen = new Set();
+  for (const item of list) {
+    const val = String(item || "").trim();
+    if (val && !seen.has(val)) {
+      seen.add(val);
+      cleaned.push(val);
+    }
+  }
+  const tok = String(newToken || "").trim();
+  if (!tok) {
+    return cleaned.slice(-maxDevices);
+  }
+  const withoutNew = cleaned.filter((tItem) => tItem !== tok);
+  withoutNew.push(tok);
+  return withoutNew.slice(-maxDevices);
+}
+
+async function syncUserLanguageSetting(langCode = getLang()) {
+  const docId = getCurrentUserSettingsDocId();
+  if (!docId) return;
+  const safeLang = String(langCode || "").toLowerCase() === "ko" ? "ko" : "en";
+  try {
+    await dbSetDoc(
+      "userSettings",
+      docId,
+      {
+        lang: safeLang,
+        updatedAt: new Date().toISOString()
+      },
+      true,
+      { silent: true }
+    );
+  } catch (_) {}
+}
+
+let fcmOnMessageUnsubscribe = null;
+
+function initForegroundFcmListener(messaging) {
+  if (!messaging || fcmOnMessageUnsubscribe) return;
+  try {
+    fcmOnMessageUnsubscribe = onMessage(messaging, async (payload) => {
+      if (!currentRole || !currentUserId) return;
+      const data = payload?.data || {};
+      if (data.alertId) {
+        // Keep blocking in-app urgent modal as foreground fallback without duplicate OS push
+        await checkAndDisplayUrgentSystemAlerts(false);
+        return;
+      }
+      if (data.type === "chat") {
+        await refreshMessengerUnreadBadges(false, { useSnapshot: true });
+      }
+    });
+  } catch (err) {
+    console.warn("[Push/FCM] Failed to attach foreground onMessage listener:", err?.code || err?.message);
+  }
+}
+
+async function savePushSubscriptionRecord(permissionState, fcmToken) {
+  const docId = getCurrentUserSettingsDocId();
+  if (!docId) return;
+
+  try {
+    let existingTokens = [];
+    try {
+      const existingSnap = await getDoc(doc(db, "userSettings", docId));
+      if (existingSnap.exists()) {
+        existingTokens = existingSnap.data()?.fcmTokens;
+      }
+    } catch (_) {}
+
+    const nextTokens = mergeFcmTokenList(existingTokens, fcmToken, 5);
+    const safeLang = getLang() === "ko" ? "ko" : "en";
+    await dbSetDoc(
+      "userSettings",
+      docId,
+      {
+        fcmTokens: nextTokens,
+        lang: safeLang,
+        pushPermission: permissionState,
+        pushEnabled: permissionState === "granted",
+        pushUpdatedAt: new Date().toISOString()
+      },
+      true,
+      { silent: true }
+    );
+  } catch (err) {
+    console.warn("[Push/FCM] Could not save FCM token to userSettings:", err?.code || err?.message);
+  }
+}
+
+async function ensurePushSubscription(swReg) {
+  const vapidKey = typeof WEB_PUSH_VAPID_PUBLIC_KEY === "string" ? WEB_PUSH_VAPID_PUBLIC_KEY.trim() : "";
+  if (!vapidKey) {
+    console.warn("[Push/FCM] WEB_PUSH_VAPID_PUBLIC_KEY is empty in firebase-init.js; skipping FCM getToken.");
+    return null;
+  }
+
+  const messaging = await getKsuMessaging();
+  if (!messaging) {
+    console.warn("[Push/FCM] Firebase Cloud Messaging is not supported in this browser environment.");
+    return null;
+  }
+
+  initForegroundFcmListener(messaging);
+
+  const reg = swReg || (await getActiveSwRegistration());
+  if (!reg) {
+    console.warn("[Push/FCM] Active service worker registration unavailable; skipping getToken.");
+    return null;
+  }
+
+  try {
+    const token = await getToken(messaging, {
+      vapidKey,
+      serviceWorkerRegistration: reg
+    });
+    return token || null;
+  } catch (err) {
+    console.warn("[Push/FCM] getToken failed:", err?.code || err?.message || err);
+    return null;
+  }
+}
+
+async function dispatchSystemBarNotification(title, options) {
+  const swReg = await getActiveSwRegistration();
+  if (swReg && typeof swReg.showNotification === "function") {
+    try {
+      await swReg.showNotification(title, options);
+      return true;
+    } catch (_) {}
+  }
+
+  if (swReg?.active && typeof swReg.active.postMessage === "function") {
+    try {
+      swReg.active.postMessage({
+        type: "KSU_SHOW_NOTIFICATION",
+        payload: { title, ...options }
+      });
+      return true;
+    } catch (_) {}
+  }
+
+  if (typeof window !== "undefined" && "Notification" in window) {
+    try {
+      const n = new window.Notification(title, options);
+      n.onclick = () => {
+        try {
+          window.focus();
+        } catch (_) {}
+        n.close();
+      };
+      return true;
+    } catch (_) {}
+  }
+  return false;
 }
 
 async function requestUrgentPushPermission(interactive = false) {
-  syncPushPermissionBannerUI();
-  if (typeof window === "undefined" || !("Notification" in window)) return "unsupported";
-  if (window.Notification.permission === "granted" || window.Notification.permission === "denied") {
+  if (isIosDevice() && !isRunningStandalonePwa() && (typeof window === "undefined" || !("Notification" in window))) {
     syncPushPermissionBannerUI();
-    return window.Notification.permission;
-  }
-  try {
-    const result = await window.Notification.requestPermission();
-    syncPushPermissionBannerUI();
-    if (interactive && result === "granted") {
-      showToast(t("toastPushAlertsEnabledTitle"), t("toastPushAlertsEnabledMsg"), "success");
+    if (interactive) {
+      showToast(t("toastIosHomeScreenRequiredTitle"), t("toastIosHomeScreenRequiredMsg"), "info");
     }
-    return result;
-  } catch (_) {
-    return "default";
+    return "ios_install_required";
   }
+
+  if (typeof window === "undefined" || !("Notification" in window)) {
+    syncPushPermissionBannerUI();
+    if (interactive) {
+      showToast(t("toastPushUnsupportedTitle"), t("toastPushUnsupportedMsg"), "warning");
+    }
+    return "unsupported";
+  }
+
+  const swReg = await getActiveSwRegistration();
+  let result = window.Notification.permission;
+
+  if (result === "denied") {
+    syncPushPermissionBannerUI();
+    if (interactive) {
+      showToast(t("toastPushBlockedTitle"), t("toastPushBlockedMsg"), "warning");
+    }
+    return "denied";
+  }
+
+  if (result === "default" && interactive) {
+    try {
+      result = await window.Notification.requestPermission();
+    } catch (_) {
+      result = window.Notification.permission || "default";
+    }
+  }
+
+  if (result === "granted") {
+    const fcmToken = await ensurePushSubscription(swReg);
+    await savePushSubscriptionRecord(result, fcmToken);
+    if (interactive) {
+      mobileAlertsBannerDismissed = true;
+      showToast(t("toastPushAlertsEnabledTitle"), t("toastPushAlertsEnabledMsg"), "success");
+      await dispatchSystemBarNotification(t("testAlertTitle"), {
+        body: t("testAlertBody"),
+        icon: "icons/icon-192.png",
+        badge: "icons/icon-192.png",
+        tag: "ksu-compass-push-ready",
+        renotify: true,
+        vibrate: [200, 100, 200]
+      });
+    }
+    syncPushPermissionBannerUI();
+  } else {
+    syncPushPermissionBannerUI();
+    if (interactive && result === "denied") {
+      showToast(t("toastPushBlockedTitle"), t("toastPushBlockedMsg"), "warning");
+    }
+  }
+
+  return result;
 }
 
-document.getElementById("btn-enable-browser-push")?.addEventListener("click", async (e) => {
+document.querySelectorAll(".enable-mobile-alerts-trigger").forEach((btn) => {
+  btn.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    closeMobileNavDrawer();
+    await requestUrgentPushPermission(true);
+  });
+});
+
+document.getElementById("btn-test-browser-push")?.addEventListener("click", async (e) => {
   e.stopPropagation();
-  await requestUrgentPushPermission(true);
+  if (typeof window !== "undefined" && "Notification" in window && window.Notification.permission === "granted") {
+    await dispatchSystemBarNotification(t("testAlertTitle"), {
+      body: t("testAlertBody"),
+      icon: "icons/icon-192.png",
+      badge: "icons/icon-192.png",
+      tag: `ksu-compass-test-${Date.now()}`,
+      renotify: true,
+      vibrate: [200, 100, 200]
+    });
+  } else {
+    await requestUrgentPushPermission(true);
+  }
+});
+
+document.getElementById("btn-dismiss-mobile-alerts-banner")?.addEventListener("click", () => {
+  mobileAlertsBannerDismissed = true;
+  syncPushPermissionBannerUI();
 });
 
 async function triggerNativeUrgentPushNotification(alertItem) {
@@ -7695,41 +8727,28 @@ async function triggerNativeUrgentPushNotification(alertItem) {
   if (pushedSet.has(alertItem.id)) return;
 
   if (typeof window === "undefined" || !("Notification" in window)) return;
-
-  if (window.Notification.permission === "default") {
-    await requestUrgentPushPermission(false);
+  if (window.Notification.permission !== "granted") {
+    syncPushPermissionBannerUI();
+    return;
   }
-  if (window.Notification.permission !== "granted") return;
 
   saveLocalPushedUrgentId(alertItem.id);
 
   const options = {
     body: alertItem.pushBody || alertItem.message,
-    icon: "logo.jpeg",
-    badge: "logo.jpeg",
+    icon: "icons/icon-192.png",
+    badge: "icons/icon-192.png",
     tag: alertItem.id,
-    requireInteraction: true
+    renotify: true,
+    requireInteraction: true,
+    vibrate: [200, 100, 200],
+    data: {
+      url: "/",
+      alertId: alertItem.id
+    }
   };
 
-  try {
-    if ("serviceWorker" in navigator) {
-      const reg = await navigator.serviceWorker.getRegistration();
-      if (reg && typeof reg.showNotification === "function") {
-        await reg.showNotification(alertItem.title, options);
-        return;
-      }
-    }
-  } catch (_) {}
-
-  try {
-    const n = new window.Notification(alertItem.title, options);
-    n.onclick = () => {
-      try {
-        window.focus();
-      } catch (_) {}
-      n.close();
-    };
-  } catch (_) {}
+  await dispatchSystemBarNotification(alertItem.title, options);
 }
 
 async function collectActiveUrgentAlertsForCurrentUser() {
@@ -7756,14 +8775,9 @@ async function collectActiveUrgentAlertsForCurrentUser() {
 
       if (isTargeted) {
         const checklistDoc = (await dbGetDoc("checklists", currentUserId)) || {};
-        const arcDoc = checklistDoc?.taskDocs?.arc || null;
-        const isArcApproved = arcDoc?.status === "approved";
-        const isArcPendingReview = Boolean(arcDoc && arcDoc.dataUrl && arcDoc.status === "pending");
-        const isArcCheckedWithoutRejection =
-          Boolean(checklistDoc?.tasks?.arc) && arcDoc?.status !== "rejected";
-        const hasSubmittedArc = isArcApproved || isArcPendingReview || isArcCheckedWithoutRejection;
+        const hasConfirmedReceipt = isStudentArcReceived(checklistDoc);
 
-        if (!hasSubmittedArc) {
+        if (!hasConfirmedReceipt) {
           const dlInfo = computeArcDeadlineInfo(cfg?.arcDeadline, cfg?.arcCustomMessage);
           const alertId = arcWarn.id || `arc_warn_${arcWarn.lastSentAt || "active"}`;
           const matchedWarnDoc =
@@ -7782,12 +8796,10 @@ async function collectActiveUrgentAlertsForCurrentUser() {
             title: t("urgentArcAlertTitle"),
             sender: t("internationalOfficeSender"),
             message: arcWarn.customMessage || dlInfo.personalizedMessage,
-            meta: FILES_ENABLED
-              ? t("urgentArcAlertMeta", { due: dlInfo.formattedDue })
-              : t("arcBannerSubmissionDeadline", { due: dlInfo.formattedDue }),
+            meta: t("urgentArcAlertMeta", { due: dlInfo.formattedDue }),
             pushBody: `${dlInfo.personalizedMessage} (${dlInfo.formattedDue})`,
             sentAt: arcWarn.lastSentAt || cfg?.updatedAt || "",
-            ctaLabel: FILES_ENABLED ? t("urgentArcAlertCta") : "",
+            ctaLabel: t("urgentArcAlertCta"),
             isAcknowledged: ackSet.has(alertId) || configAck
           });
         }
@@ -7949,11 +8961,12 @@ document.getElementById("btn-urgent-alert-action")?.addEventListener("click", as
       renderUrgentBlockingModalFromQueue();
       await renderUrgentAlertsBellDropdown();
 
-      if (!FILES_ENABLED) return;
       if (targetAlert.kind === "student_arc" && currentRole === "student") {
-        pendingUploadTaskId = "arc";
-        document.getElementById("task-doc-input")?.click();
-      } else if (targetAlert.kind === "mentor_report" && currentRole === "mentor") {
+        const receiptBox = document.getElementById("student-arc-receipt-box");
+        const receiptCb = document.getElementById("student-arc-received-cb");
+        receiptBox?.scrollIntoView({ behavior: "smooth", block: "center" });
+        receiptCb?.focus();
+      } else if (FILES_ENABLED && targetAlert.kind === "mentor_report" && currentRole === "mentor") {
         const reportModal = document.getElementById("monthly-report-modal");
         const monthInput = document.getElementById("report-month-input");
         if (monthInput && targetAlert.monthKey) monthInput.value = targetAlert.monthKey;
@@ -8104,6 +9117,331 @@ document.addEventListener("click", (e) => {
 // ============================================================
 let activeChatRecipientRoleLabel = "";
 let cachedMessengerThreads = [];
+let activeThreadsUnsubscribe = null;
+let activeThreadsSubscriptionKey = "";
+let latestChatsSnapshotDocs = [];
+let latestChatsSnapshotReady = false;
+let activeChannelSubscribedId = "";
+let activeChannelMessages = [];
+let activeChannelMessagesLoaded = false;
+let activeChannelLastError = null;
+let optimisticChannelReadAt = new Map();
+let unreadCountCache = new Map();
+let isFirstThreadsSnapshot = true;
+
+function stopMessengerSubscriptions() {
+  if (activeThreadsUnsubscribe) {
+    activeThreadsUnsubscribe();
+    activeThreadsUnsubscribe = null;
+  }
+  if (activeChatUnsubscribe) {
+    activeChatUnsubscribe();
+    activeChatUnsubscribe = null;
+  }
+  activeThreadsSubscriptionKey = "";
+  activeChannelSubscribedId = "";
+  activeChannelMessages = [];
+  activeChannelMessagesLoaded = false;
+  activeChannelLastError = null;
+  latestChatsSnapshotDocs = [];
+  latestChatsSnapshotReady = false;
+  optimisticChannelReadAt.clear();
+  unreadCountCache.clear();
+  isFirstThreadsSnapshot = true;
+}
+
+function getEffectiveMyLastReadAt(chatDoc, myKey) {
+  const channelLower = String(chatDoc?._id || "").toLowerCase();
+  const fromDoc =
+    chatDoc?.lastReadAt && typeof chatDoc.lastReadAt === "object"
+      ? String(chatDoc.lastReadAt[myKey] || "")
+      : "";
+  const fromOpt = String(optimisticChannelReadAt.get(channelLower) || "");
+  return fromOpt > fromDoc ? fromOpt : fromDoc;
+}
+
+function getLatestSnapshotChatDoc(channelId) {
+  const target = String(channelId || "").toLowerCase();
+  return latestChatsSnapshotDocs.find((d) => String(d?._id || "").toLowerCase() === target) || null;
+}
+
+async function computeChannelUnreadInfo(chatDoc, myKey) {
+  const channelId = String(chatDoc?._id || "");
+  const channelLower = channelId.toLowerCase();
+  const myLastReadAt = getEffectiveMyLastReadAt(chatDoc, myKey);
+  const legacyMsgs = Array.isArray(chatDoc?.messages) ? chatDoc.messages : [];
+  const parentLastAt = String(chatDoc?.lastMessageAt || "");
+
+  if (legacyMsgs.length === 0) {
+    if (!parentLastAt || (myLastReadAt && parentLastAt <= myLastReadAt)) {
+      return { count: 0, latestSig: "", latestSender: "", latestSenderName: "", latestText: "" };
+    }
+
+    if (activeChannelSubscribedId === channelLower && activeChannelMessagesLoaded) {
+      const unreadMsgs = activeChannelMessages.filter((m) => {
+        const sLower = String(m.senderId || "").toLowerCase();
+        if (!sLower || sLower === myKey) return false;
+        if (!isMessengerPairAuthorized(currentRole, currentUserId, sLower)) return false;
+        return !myLastReadAt || String(m.sentAt || "") > myLastReadAt;
+      });
+      const lastU = unreadMsgs[unreadMsgs.length - 1];
+      return {
+        count: unreadMsgs.length,
+        latestSig: lastU ? `${channelLower}_${lastU.sentAt || ""}_${lastU.senderId || ""}` : "",
+        latestSender: lastU ? String(lastU.senderId || "").toLowerCase() : "",
+        latestSenderName: lastU?.senderName || "",
+        latestText: lastU?.text || ""
+      };
+    }
+
+    const cacheKey = `${parentLastAt}|${myLastReadAt}`;
+    const cached = unreadCountCache.get(channelLower);
+    if (cached && cached.key === cacheKey) {
+      return cached.result;
+    }
+
+    try {
+      const subRef = collection(db, "chats", channelId, "messages");
+      const q = myLastReadAt ? query(subRef, where("sentAt", ">", myLastReadAt)) : subRef;
+      const snap = await getDocs(q);
+      const unreadMsgs = [];
+      snap.forEach((docSnap) => {
+        const m = docSnap.data() || {};
+        const sLower = String(m.senderId || "").toLowerCase();
+        if (!sLower || sLower === myKey) return;
+        if (!isMessengerPairAuthorized(currentRole, currentUserId, sLower)) return;
+        if (!myLastReadAt || String(m.sentAt || "") > myLastReadAt) {
+          unreadMsgs.push(m);
+        }
+      });
+      unreadMsgs.sort((a, b) => String(a.sentAt || "").localeCompare(String(b.sentAt || "")));
+      const lastU = unreadMsgs[unreadMsgs.length - 1];
+      const result = {
+        count: unreadMsgs.length,
+        latestSig: lastU ? `${channelLower}_${lastU.sentAt || ""}_${lastU.senderId || ""}` : "",
+        latestSender: lastU ? String(lastU.senderId || "").toLowerCase() : "",
+        latestSenderName: lastU?.senderName || "",
+        latestText: lastU?.text || ""
+      };
+      unreadCountCache.set(channelLower, { key: cacheKey, result });
+      return result;
+    } catch (err) {
+      console.warn(`[Messenger] Unread query failed for ${channelId}:`, err?.code, err?.message);
+      const lastSenderLower = String(chatDoc?.lastSenderId || "").toLowerCase();
+      const isUnread =
+        Boolean(lastSenderLower) &&
+        lastSenderLower !== myKey &&
+        isMessengerPairAuthorized(currentRole, currentUserId, lastSenderLower) &&
+        (!myLastReadAt || parentLastAt > myLastReadAt);
+      return {
+        count: isUnread ? 1 : 0,
+        latestSig: isUnread ? `${channelLower}_${parentLastAt}_${lastSenderLower}` : "",
+        latestSender: lastSenderLower,
+        latestSenderName: lastSenderLower,
+        latestText: String(chatDoc?.lastMessageText || "")
+      };
+    }
+  }
+
+  // Read-only fallback for un-migrated legacy chats storing messages[]
+  const unreadLegacy = legacyMsgs.filter((m) => {
+    const sLower = String(m.senderId || "").toLowerCase();
+    if (!sLower || sLower === myKey) return false;
+    if (!isMessengerPairAuthorized(currentRole, currentUserId, sLower)) return false;
+    if (myLastReadAt && String(m.sentAt || "") <= myLastReadAt) return false;
+    const readBy = Array.isArray(m.readBy) ? m.readBy : [];
+    return !readBy.includes(myKey);
+  });
+  const lastU = unreadLegacy[unreadLegacy.length - 1];
+  return {
+    count: unreadLegacy.length,
+    latestSig: lastU ? `${channelLower}_${lastU.sentAt || ""}_${lastU.senderId || ""}` : "",
+    latestSender: lastU ? String(lastU.senderId || "").toLowerCase() : "",
+    latestSenderName: lastU?.senderName || "",
+    latestText: lastU?.text || ""
+  };
+}
+
+async function getScopedChatsForThreadsAndBadges(options = {}) {
+  if (options?.useSnapshot && latestChatsSnapshotReady) {
+    return latestChatsSnapshotDocs;
+  }
+  if (latestChatsSnapshotReady && activeThreadsUnsubscribe) {
+    return latestChatsSnapshotDocs;
+  }
+  return await loadScopedChatsForCurrentUser(options);
+}
+
+async function startMessengerThreadsSubscription() {
+  const myKey = getMyChatKey();
+  if (!myKey || !currentRole) {
+    stopMessengerSubscriptions();
+    return;
+  }
+
+  if (scopedRosterCache.size === 0) {
+    await loadScopedRosterDocsForCurrentUser({ silent: true });
+  }
+
+  let resolvedStudentMentor = "";
+  if (currentRole === "student") {
+    const stuDoc = scopedRosterCache.get(myKey);
+    resolvedStudentMentor =
+      getDocMentorRef(stuDoc) || cleanMentorRefValue(currentStudentMentorId);
+    if (!resolvedStudentMentor) {
+      const chkDoc = await dbGetDoc("checklists", myKey, { silent: true }).catch(() => null);
+      resolvedStudentMentor = getDocMentorRef(chkDoc);
+    }
+    if (resolvedStudentMentor) {
+      currentStudentMentorId = resolvedStudentMentor;
+    }
+  }
+
+  const nextKey = `${currentRole}::${myKey}::${resolvedStudentMentor.toLowerCase()}`;
+  if (activeThreadsUnsubscribe && activeThreadsSubscriptionKey === nextKey) {
+    return;
+  }
+
+  if (activeThreadsUnsubscribe) {
+    activeThreadsUnsubscribe();
+    activeThreadsUnsubscribe = null;
+  }
+  activeThreadsSubscriptionKey = nextKey;
+  isFirstThreadsSnapshot = true;
+
+  const handleSnapshotDocs = async (rawDocs) => {
+    const hydrated = await hydrateMissingMentorChatPartners(rawDocs);
+    latestChatsSnapshotDocs = hydrated.filter((d) =>
+      isChatChannelAuthorizedForCurrentSession(d._id)
+    );
+    latestChatsSnapshotReady = true;
+
+    const showToastOnNew = !isFirstThreadsSnapshot;
+    isFirstThreadsSnapshot = false;
+
+    await refreshMessengerUnreadBadges(showToastOnNew, { useSnapshot: true });
+    const chatModal = document.getElementById("chat-modal");
+    if (chatModal && chatModal.style.display === "flex") {
+      await renderMessengerThreadsList();
+      if (activeChatRecipientId) {
+        await renderChatMessages();
+      }
+    }
+  };
+
+  if (currentRole === "student") {
+    if (!resolvedStudentMentor) {
+      latestChatsSnapshotDocs = [];
+      latestChatsSnapshotReady = true;
+      await refreshMessengerUnreadBadges(false, { useSnapshot: true });
+      return;
+    }
+    const channelId = getChatChannelId(myKey, resolvedStudentMentor);
+    activeThreadsUnsubscribe = onSnapshot(
+      doc(db, "chats", channelId),
+      (docSnap) => {
+        const rawDocs = docSnap.exists() ? [{ ...docSnap.data(), _id: docSnap.id }] : [];
+        handleSnapshotDocs(rawDocs);
+      },
+      (err) => {
+        console.error(
+          `[Messenger] Student thread listener (${channelId}) failed:`,
+          err?.code,
+          err?.message,
+          err
+        );
+      }
+    );
+    return;
+  }
+
+  const chatsQuery = query(collection(db, "chats"), where("participants", "array-contains", myKey));
+  activeThreadsUnsubscribe = onSnapshot(
+    chatsQuery,
+    (snap) => {
+      const rawDocs = [];
+      snap.forEach((docSnap) => {
+        rawDocs.push({ ...docSnap.data(), _id: docSnap.id });
+      });
+      handleSnapshotDocs(rawDocs);
+    },
+    (err) => {
+      console.error("[Messenger] Threads collection listener failed:", err?.code, err?.message, err);
+    }
+  );
+}
+
+function subscribeToActiveChatMessages(channelId, forceResubscribe = false) {
+  if (!channelId) {
+    if (activeChatUnsubscribe) {
+      activeChatUnsubscribe();
+      activeChatUnsubscribe = null;
+    }
+    activeChannelSubscribedId = "";
+    activeChannelMessages = [];
+    activeChannelMessagesLoaded = false;
+    activeChannelLastError = null;
+    return;
+  }
+
+  const targetLower = String(channelId).toLowerCase();
+  if (!forceResubscribe && activeChatUnsubscribe && activeChannelSubscribedId === targetLower) {
+    return;
+  }
+
+  if (activeChatUnsubscribe) {
+    activeChatUnsubscribe();
+    activeChatUnsubscribe = null;
+  }
+
+  activeChannelSubscribedId = targetLower;
+  activeChannelMessages = [];
+  activeChannelMessagesLoaded = false;
+  activeChannelLastError = null;
+
+  const subQuery = query(
+    collection(db, "chats", String(channelId), "messages"),
+    orderBy("sentAt", "asc")
+  );
+
+  activeChatUnsubscribe = onSnapshot(
+    subQuery,
+    (snap) => {
+      if (activeChannelSubscribedId !== targetLower) return;
+      activeChannelLastError = null;
+      const nextMsgs = [];
+      snap.forEach((d) => {
+        nextMsgs.push({ ...d.data(), _id: d.id });
+      });
+      activeChannelMessages = nextMsgs;
+      activeChannelMessagesLoaded = true;
+      renderChatMessages();
+
+      const myKey = getMyChatKey();
+      const lastOther = [...nextMsgs]
+        .reverse()
+        .find((m) => String(m.senderId || "").toLowerCase() !== myKey);
+      if (lastOther?.sentAt) {
+        markChannelMessagesAsRead(channelId, lastOther.sentAt).then(() => {
+          renderMessengerThreadsList();
+          refreshMessengerUnreadBadges(false, { useSnapshot: true });
+        });
+      }
+    },
+    (err) => {
+      console.error(
+        `[Messenger] onSnapshot(chats/${channelId}/messages) failed:`,
+        err?.code || "unknown",
+        err?.message || err,
+        err
+      );
+      if (activeChannelSubscribedId !== targetLower) return;
+      activeChannelLastError = err;
+      activeChannelMessagesLoaded = false;
+      renderChatMessages();
+    }
+  );
+}
 
 function syncMessengerRoleChromeAndComposer(hasAuthorizedTarget = false) {
   const scopeEl = document.getElementById("messenger-subtitle-scope");
@@ -8166,9 +9504,9 @@ async function buildMessengerThreadsForCurrentUser() {
   const myKey = getMyChatKey();
   if (!myKey || !currentRole) return [];
 
-  // Load role-scoped roster and participant-scoped chats so non-admins never run unfiltered collection reads
+  // Load role-scoped roster and live/scoped chats without unfiltered reads
   const allRoster = await loadScopedRosterDocsForCurrentUser();
-  const allChats = await loadScopedChatsForCurrentUser();
+  const allChats = await getScopedChatsForThreadsAndBadges();
 
   const rosterById = new Map();
   allRoster.forEach((person) => {
@@ -8177,21 +9515,30 @@ async function buildMessengerThreadsForCurrentUser() {
     }
   });
 
-  // Keep currentStudentMentorId synchronized with latest roster assignment when in student session
   if (currentRole === "student" && currentUserId) {
     const meDoc = rosterById.get(String(currentUserId).toLowerCase());
-    if (meDoc) {
-      const candId = cleanMentorRefValue(meDoc.mentorId);
-      const candDoc = candId ? rosterById.get(candId.toLowerCase()) : null;
-      currentStudentMentorId = candId && candDoc && candDoc.role !== "student" ? candId : null;
+    const candId = getDocMentorRef(meDoc) || cleanMentorRefValue(currentStudentMentorId);
+    const candDoc = candId ? rosterById.get(candId.toLowerCase()) : null;
+    if (candId && candDoc && candDoc.role !== "student") {
+      currentStudentMentorId = candId;
+    } else if (!candId) {
+      currentStudentMentorId = null;
     }
+  } else if (currentRole === "mentor" && Array.isArray(allChats) && allChats.length > 0) {
+    const hydratedExtra = await hydrateMissingMentorChatPartners(allChats);
+    hydratedExtra.forEach(() => {});
+    scopedRosterCache.forEach((cachedDoc, cachedKey) => {
+      if (!rosterById.has(cachedKey) && cachedDoc?.role === "student" && getDocMentorRef(cachedDoc) === myKey) {
+        allRoster.push({ ...cachedDoc, _id: cachedKey });
+        rosterById.set(cachedKey, { ...cachedDoc, _id: cachedKey });
+      }
+    });
   }
 
   const threadsMap = new Map();
   const ensureContact = (id, name, roleTag) => {
     const key = String(id || "").trim().toLowerCase();
     if (!key || key === myKey) return;
-    // Enforce strict role permission matrix before exposing ANY contact in threadsMap
     if (!isMessengerPairAuthorized(currentRole, currentUserId, key, rosterById)) {
       return;
     }
@@ -8211,9 +9558,7 @@ async function buildMessengerThreadsForCurrentUser() {
     }
   };
 
-  // Pre-populate STRICTLY authorized contacts per role
   if (currentRole === "student") {
-    // Student ONLY sees their Assigned Mentor — NEVER International Office / Admin!
     if (currentStudentMentorId) {
       const mDoc = rosterById.get(String(currentStudentMentorId).toLowerCase());
       if (mDoc && mDoc.role !== "student") {
@@ -8225,47 +9570,42 @@ async function buildMessengerThreadsForCurrentUser() {
       }
     }
   } else if (currentRole === "mentor") {
-    // Mentor sees Admin + their Assigned Students ONLY
     ensureContact("admin", t("internationalOfficeSender"), t("adminSupportRole"));
     allRoster
       .filter(
         (r) =>
           r.role === "student" &&
-          cleanMentorRefValue(r.mentorId).toLowerCase() === String(currentUserId || "").trim().toLowerCase()
+          cleanMentorRefValue(r.mentorId ?? r.mentor_id).toLowerCase() === String(currentUserId || "").trim().toLowerCase()
       )
       .forEach((stu) => {
         ensureContact(stu._id, stu.name || stu._id, t("assignedMenteeRole"));
       });
   } else if (currentRole === "admin") {
-    // Admin sees Mentors ONLY — NEVER Students!
     allRoster
       .filter((r) => r.role === "mentor")
       .forEach((m) => ensureContact(m._id, m.name || m._id, t("mentorRoleLabelShort")));
   }
 
-  // Merge chronological chat history & unread counts ONLY for authorized channels
-  allChats.forEach((chatDoc) => {
+  for (const chatDoc of allChats) {
     const chIdLower = String(chatDoc._id || "").toLowerCase();
     const parts = chIdLower.split("__").filter(Boolean);
     const isParticipant =
       parts.includes(myKey) ||
       (Array.isArray(chatDoc.participants) &&
         chatDoc.participants.some((p) => String(p).toLowerCase() === myKey));
-    if (!isParticipant) return;
+    if (!isParticipant) continue;
 
     let otherKey = parts.find((p) => p && p !== myKey) || "";
     if (!otherKey && Array.isArray(chatDoc.participants)) {
       otherKey =
         chatDoc.participants.map((p) => String(p).toLowerCase()).find((p) => p && p !== myKey) || "";
     }
-    if (!otherKey) return;
+    if (!otherKey) continue;
 
-    // Strict Authorization Check: ignore any legacy or unauthorized channel
     if (!isMessengerPairAuthorized(currentRole, currentUserId, otherKey, rosterById)) {
-      return;
+      continue;
     }
 
-    const messages = Array.isArray(chatDoc.messages) ? chatDoc.messages : [];
     const rPerson = rosterById.get(otherKey);
     const inferredRole =
       otherKey === "admin"
@@ -8280,8 +9620,9 @@ async function buildMessengerThreadsForCurrentUser() {
 
     let inferredName =
       otherKey === "admin" ? t("internationalOfficeSender") : rPerson?.name || otherKey;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const m = messages[i];
+    const legacyMessages = Array.isArray(chatDoc.messages) ? chatDoc.messages : [];
+    for (let i = legacyMessages.length - 1; i >= 0; i--) {
+      const m = legacyMessages[i];
       if (String(m.senderId || "").toLowerCase() === otherKey && m.senderName) {
         inferredName = m.senderName;
         break;
@@ -8294,28 +9635,25 @@ async function buildMessengerThreadsForCurrentUser() {
 
     ensureContact(rPerson?._id || otherKey, inferredName, inferredRole);
     const entry = threadsMap.get(otherKey);
-    if (!entry) return;
+    if (!entry) continue;
 
     entry.channelId = chatDoc._id;
-    entry.totalMessages = messages.length;
+    const unreadInfo = await computeChannelUnreadInfo(chatDoc, myKey);
+    entry.unreadCount = unreadInfo.count;
 
-    let unreadInThread = 0;
-    messages.forEach((m) => {
-      const senderLower = String(m.senderId || "").toLowerCase();
-      if (senderLower !== myKey) {
-        const readBy = Array.isArray(m.readBy) ? m.readBy : [];
-        if (!readBy.includes(myKey)) unreadInThread++;
-      }
-    });
-    entry.unreadCount = unreadInThread;
-
-    if (messages.length > 0) {
-      const lastMsg = messages[messages.length - 1];
+    if (legacyMessages.length > 0 && chatDoc.lastMessageAt === undefined) {
+      const lastMsg = legacyMessages[legacyMessages.length - 1];
       entry.lastMessageText = lastMsg.text || "";
       entry.lastSenderKey = String(lastMsg.senderId || "").toLowerCase();
       entry.lastSentAt = lastMsg.sentAt || chatDoc.updatedAt || "";
+      entry.totalMessages = legacyMessages.length;
+    } else {
+      entry.lastMessageText = String(chatDoc.lastMessageText || "");
+      entry.lastSenderKey = String(chatDoc.lastSenderId || "").toLowerCase();
+      entry.lastSentAt = String(chatDoc.lastMessageAt || chatDoc.updatedAt || "");
+      entry.totalMessages = entry.lastSentAt ? 1 : legacyMessages.length;
     }
-  });
+  }
 
   const threads = Array.from(threadsMap.values());
   threads.sort((a, b) => {
@@ -8347,13 +9685,13 @@ async function renderMessengerThreadsList() {
   if (!listEl) return;
 
   const threads = await buildMessengerThreadsForCurrentUser();
-  const query = (document.getElementById("messenger-search-input")?.value || "").trim().toLowerCase();
+  const queryText = (document.getElementById("messenger-search-input")?.value || "").trim().toLowerCase();
   const myKey = getMyChatKey();
 
-  // Clear activeChatRecipientId if it is no longer authorized (e.g. mentor reassigned)
   if (activeChatRecipientId && !isMessengerPairAuthorized(currentRole, currentUserId, activeChatRecipientId)) {
     activeChatRecipientId = null;
     activeChatRecipientName = "";
+    subscribeToActiveChatMessages(null);
   }
   const activeKey = String(activeChatRecipientId || "").toLowerCase();
   syncMessengerRoleChromeAndComposer(Boolean(activeChatRecipientId));
@@ -8370,12 +9708,12 @@ async function renderMessengerThreadsList() {
   }
 
   const filtered = threads.filter((th) => {
-    if (!query) return true;
+    if (!queryText) return true;
     return (
-      String(th.contactName).toLowerCase().includes(query) ||
-      String(th.contactId).toLowerCase().includes(query) ||
-      String(th.roleTag).toLowerCase().includes(query) ||
-      String(th.lastMessageText).toLowerCase().includes(query)
+      String(th.contactName).toLowerCase().includes(queryText) ||
+      String(th.contactId).toLowerCase().includes(queryText) ||
+      String(th.roleTag).toLowerCase().includes(queryText) ||
+      String(th.lastMessageText).toLowerCase().includes(queryText)
     );
   });
 
@@ -8440,13 +9778,18 @@ document.getElementById("messenger-search-input")?.addEventListener("input", () 
   renderMessengerThreadsList();
 });
 
+let selectConversationSeq = 0;
+
 async function selectMessengerConversation(recipientId, recipientName, roleLabel = "", openMobilePane = true) {
   if (!recipientId) return false;
+  const seq = ++selectConversationSeq;
 
   const allRoster = await loadScopedRosterDocsForCurrentUser();
+  if (seq !== selectConversationSeq) return false;
   if (!isMessengerPairAuthorized(currentRole, currentUserId, recipientId, allRoster)) {
     activeChatRecipientId = null;
     activeChatRecipientName = "";
+    subscribeToActiveChatMessages(null);
     syncMessengerRoleChromeAndComposer(false);
     await renderChatMessages();
     showToast(
@@ -8486,12 +9829,16 @@ async function selectMessengerConversation(recipientId, recipientName, roleLabel
 
   const senderKey = getMyChatKey();
   const channelId = getChatChannelId(senderKey, activeChatRecipientId);
+  subscribeToActiveChatMessages(channelId);
   await markChannelMessagesAsRead(channelId);
+  if (seq !== selectConversationSeq) return false;
   await renderChatMessages();
+  if (seq !== selectConversationSeq) return false;
   await renderMessengerThreadsList();
-  await refreshMessengerUnreadBadges(false);
+  if (seq !== selectConversationSeq) return false;
+  await refreshMessengerUnreadBadges(false, { useSnapshot: true });
 
-  if (inputEl && !inputEl.disabled && typeof window !== "undefined" && window.innerWidth > 768) {
+  if (seq === selectConversationSeq && inputEl && !inputEl.disabled && typeof window !== "undefined" && window.innerWidth > 768) {
     inputEl.focus();
   }
   return true;
@@ -8502,9 +9849,10 @@ async function openMessengerDrawer(recipientId = null, recipientName = null, rol
   const drawerCard = document.getElementById("messenger-drawer");
   if (!modal) return false;
 
+  const openSeq = selectConversationSeq;
+  await startMessengerThreadsSubscription();
   const threads = await buildMessengerThreadsForCurrentUser();
 
-  // Block unauthorized targeted chat opens before opening or switching threads
   if (recipientId) {
     if (!isMessengerPairAuthorized(currentRole, currentUserId, recipientId)) {
       showToast(
@@ -8536,6 +9884,7 @@ async function openMessengerDrawer(recipientId = null, recipientName = null, rol
   if (activeChatRecipientId && !isMessengerPairAuthorized(currentRole, currentUserId, activeChatRecipientId)) {
     activeChatRecipientId = null;
     activeChatRecipientName = "";
+    subscribeToActiveChatMessages(null);
   }
 
   const isMobileViewport = typeof window !== "undefined" && window.innerWidth <= 768;
@@ -8543,8 +9892,8 @@ async function openMessengerDrawer(recipientId = null, recipientName = null, rol
     if (drawerCard) drawerCard.classList.remove("mobile-thread-open");
     await renderMessengerThreadsList();
     await renderChatMessages();
-    await refreshMessengerUnreadBadges(false);
-  } else {
+    await refreshMessengerUnreadBadges(false, { useSnapshot: true });
+  } else if (selectConversationSeq === openSeq) {
     if (activeChatRecipientId) {
       await selectMessengerConversation(
         activeChatRecipientId,
@@ -8573,6 +9922,7 @@ function closeMessengerDrawer() {
   const drawerCard = document.getElementById("messenger-drawer");
   if (modal) modal.style.display = "none";
   if (drawerCard) drawerCard.classList.remove("mobile-thread-open");
+  subscribeToActiveChatMessages(null);
 }
 
 document.getElementById("nav-messenger-btn")?.addEventListener("click", () => {
@@ -8597,7 +9947,7 @@ document.getElementById("chat-modal")?.addEventListener("click", (e) => {
 document.getElementById("messenger-mark-all-read")?.addEventListener("click", async () => {
   const myKey = getMyChatKey();
   if (!myKey) return;
-  const allChats = await loadScopedChatsForCurrentUser();
+  const allChats = await getScopedChatsForThreadsAndBadges();
   for (const chatDoc of allChats) {
     const channelId = String(chatDoc._id || "").toLowerCase();
     if (channelId.split("__").includes(myKey) && isChatChannelAuthorizedForCurrentSession(channelId)) {
@@ -8605,7 +9955,7 @@ document.getElementById("messenger-mark-all-read")?.addEventListener("click", as
     }
   }
   await renderMessengerThreadsList();
-  await refreshMessengerUnreadBadges(false);
+  await refreshMessengerUnreadBadges(false, { useSnapshot: true });
   showToast(t("toastMessengerUpdatedTitle"), t("toastMessengerUpdatedMsg"), "info");
 });
 
@@ -8634,10 +9984,43 @@ async function renderChatMessages() {
 
   const senderKey = getMyChatKey();
   const channelId = getChatChannelId(senderKey, activeChatRecipientId);
-  const chatDoc = (await dbGetDoc("chats", channelId)) || { messages: [] };
-  const messages = Array.isArray(chatDoc.messages)
-    ? [...chatDoc.messages].sort((a, b) => String(a.sentAt || "").localeCompare(String(b.sentAt || "")))
-    : [];
+  subscribeToActiveChatMessages(channelId);
+
+  if (activeChannelLastError) {
+    const errCode = activeChannelLastError?.code || activeChannelLastError?.message || "unknown";
+    listEl.innerHTML = `
+      <div class="messenger-placeholder-state">
+        <span>⚠️</span>
+        <strong>${escapeHtml(t("syncErrorTitle"))}</strong>
+        <p>${escapeHtml(t("chatThreadLoadErrorMsg", { code: errCode }))}</p>
+        <button type="button" class="btn-table-action" id="btn-retry-chat-thread" style="margin-top: 8px;">${escapeHtml(t("retryBtn"))}</button>
+      </div>
+    `;
+    document.getElementById("btn-retry-chat-thread")?.addEventListener("click", () => {
+      subscribeToActiveChatMessages(channelId, true);
+    });
+    return;
+  }
+
+  if (!activeChannelMessagesLoaded) {
+    listEl.innerHTML = `
+      <div class="messenger-placeholder-state">
+        <span>💬</span>
+        <p>${escapeHtml(t("loadingConversations"))}</p>
+      </div>
+    `;
+    return;
+  }
+
+  let messages = [...activeChannelMessages];
+  if (messages.length === 0) {
+    const parentDoc = getLatestSnapshotChatDoc(channelId);
+    if (Array.isArray(parentDoc?.messages) && parentDoc.messages.length > 0) {
+      messages = [...parentDoc.messages].sort((a, b) =>
+        String(a.sentAt || "").localeCompare(String(b.sentAt || ""))
+      );
+    }
+  }
 
   if (messages.length === 0) {
     listEl.innerHTML = `
@@ -8674,10 +10057,10 @@ async function renderChatMessages() {
 document.getElementById("chat-input-form")?.addEventListener("submit", async (e) => {
   e.preventDefault();
   const inputEl = document.getElementById("chat-text-input");
+  const sendBtn = document.getElementById("chat-send-btn");
   const text = (inputEl?.value || "").trim();
   if (!text || !activeChatRecipientId) return;
 
-  // Enforce strict authorization before creating or appending to any chat channel
   if (!isMessengerPairAuthorized(currentRole, currentUserId, activeChatRecipientId)) {
     showToast(t("toastAccessRestrictedTitle"), t("toastNotAuthorizedToMessageUser"), "error");
     return;
@@ -8689,39 +10072,69 @@ document.getElementById("chat-input-form")?.addEventListener("submit", async (e)
   const nowIso = new Date().toISOString();
 
   const performSendChatMessage = async () => {
+    if (sendBtn) sendBtn.disabled = true;
     try {
-      const chatDoc = (await dbGetDoc("chats", channelId)) || { messages: [] };
-      const messages = Array.isArray(chatDoc.messages) ? [...chatDoc.messages] : [];
-      messages.push({
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        throw new Error("Network is offline.");
+      }
+
+      const batch = writeBatch(db);
+      const msgRef = doc(collection(db, "chats", channelId, "messages"));
+      batch.set(msgRef, {
         senderId: senderKey,
         senderName: currentRole === "admin" ? t("internationalOfficeName") : currentUserName,
         recipientId: recipientKey,
         recipientName: activeChatRecipientName,
         text,
-        readBy: [senderKey],
         sentAt: nowIso
       });
 
-      await dbSetDoc(
-        "chats",
-        channelId,
-        {
-          participants: [senderKey, recipientKey].sort(),
+      const parentRef = doc(db, "chats", channelId);
+      const existingParent = getLatestSnapshotChatDoc(channelId) ||
+        (await dbGetDoc("chats", channelId, { silent: true }).catch(() => null));
+
+      if (existingParent && !("messages" in existingParent)) {
+        batch.update(parentRef, {
+          lastMessageText: text,
           lastSenderId: senderKey,
-          messages,
-          updatedAt: nowIso
-        },
-        true,
-        { onRetry: performSendChatMessage }
-      );
+          lastMessageAt: nowIso,
+          updatedAt: nowIso,
+          [`lastReadAt.${senderKey}`]: nowIso
+        });
+      } else {
+        const existingLastRead =
+          existingParent?.lastReadAt && typeof existingParent.lastReadAt === "object"
+            ? existingParent.lastReadAt
+            : {};
+        batch.set(parentRef, {
+          participants: Array.isArray(existingParent?.participants) && existingParent.participants.length === 2
+            ? existingParent.participants
+            : [senderKey, recipientKey].sort(),
+          lastMessageText: text,
+          lastSenderId: senderKey,
+          lastMessageAt: nowIso,
+          updatedAt: nowIso,
+          lastReadAt: {
+            ...existingLastRead,
+            [senderKey]: nowIso
+          }
+        });
+      }
+
+      optimisticChannelReadAt.set(channelId.toLowerCase(), nowIso);
+      await batch.commit();
 
       if (inputEl) inputEl.value = "";
-      await renderChatMessages();
       await renderMessengerThreadsList();
-      await refreshMessengerUnreadBadges(false);
+      await refreshMessengerUnreadBadges(false, { useSnapshot: true });
     } catch (err) {
+      console.error(`[Messenger] send batch (${channelId}) failed:`, err?.code || "unknown", err?.message || err, err);
       if (!err?._syncToastShown) {
         showToast(t("toastMessageBlockedTitle"), err.message || t("toastMessageBlockedMsg"), "error");
+      }
+    } finally {
+      if (sendBtn) {
+        sendBtn.disabled = !activeChatRecipientId;
       }
     }
   };
@@ -8729,7 +10142,7 @@ document.getElementById("chat-input-form")?.addEventListener("submit", async (e)
   await performSendChatMessage();
 });
 
-// System B Unread Counter & Lightweight Toast Refresh (Strictly NO Blocking Popups & Authorized Channels Only!)
+// System B Unread Counter & Lightweight Toast Refresh (onSnapshot + per-user lastReadAt)
 async function refreshMessengerUnreadBadges(showToastOnNew = false, options = {}) {
   const myKey = getMyChatKey();
   const navBadge = document.getElementById("nav-messenger-unread-badge");
@@ -8745,60 +10158,52 @@ async function refreshMessengerUnreadBadges(showToastOnNew = false, options = {}
     return;
   }
 
-  const allChats = await loadScopedChatsForCurrentUser(options);
+  const allChats = await getScopedChatsForThreadsAndBadges(options);
   let unreadCount = 0;
   let unreadFromMentor = 0;
   let unreadFromAdmin = 0;
 
-  allChats.forEach((chatDoc) => {
+  for (const chatDoc of allChats) {
     const channelId = String(chatDoc._id || "").toLowerCase();
-    if (!isChatChannelAuthorizedForCurrentSession(channelId)) return;
+    if (!isChatChannelAuthorizedForCurrentSession(channelId)) continue;
 
     const parts = channelId.split("__").filter(Boolean);
     const isParticipant =
       parts.includes(myKey) ||
       (Array.isArray(chatDoc.participants) &&
         chatDoc.participants.some((p) => String(p).toLowerCase() === myKey));
-    if (!isParticipant) return;
+    if (!isParticipant) continue;
 
-    const messages = Array.isArray(chatDoc.messages) ? chatDoc.messages : [];
-    messages.forEach((m, idx) => {
-      const senderLower = String(m.senderId || "").toLowerCase();
-      if (senderLower === myKey) return;
-      if (!isMessengerPairAuthorized(currentRole, currentUserId, senderLower)) return;
-
-      const readBy = Array.isArray(m.readBy) ? m.readBy : [];
-      const isUnread = !readBy.includes(myKey);
-      const sig = `${channelId}_${idx}_${m.sentAt || ""}`;
-
-      if (isUnread) {
-        unreadCount++;
-        if (currentStudentMentorId && senderLower === String(currentStudentMentorId).toLowerCase()) {
-          unreadFromMentor++;
-        }
-        if (currentRole === "mentor" && senderLower === "admin") {
-          unreadFromAdmin++;
-        }
-
-        if (showToastOnNew && !knownUnreadMsgSignatures.has(sig)) {
-          const chatModal = document.getElementById("chat-modal");
-          const isChatOpenWithSender =
-            chatModal?.style.display === "flex" &&
-            String(activeChatRecipientId || "").toLowerCase() === senderLower;
-
-          if (!isChatOpenWithSender) {
-            // Lightweight non-blocking toast preview ONLY — never opens a blocking modal!
-            showToast(
-              `💬 ${m.senderName || m.senderId}`,
-              m.text || t("newMessageInMessenger"),
-              "info"
-            );
-          }
-        }
-        knownUnreadMsgSignatures.add(sig);
+    const info = await computeChannelUnreadInfo(chatDoc, myKey);
+    if (info.count > 0) {
+      unreadCount += info.count;
+      const senderLower = info.latestSender;
+      if (currentStudentMentorId && senderLower === String(currentStudentMentorId).toLowerCase()) {
+        unreadFromMentor += info.count;
       }
-    });
-  });
+      if (currentRole === "mentor" && senderLower === "admin") {
+        unreadFromAdmin += info.count;
+      }
+
+      if (showToastOnNew && info.latestSig && !knownUnreadMsgSignatures.has(info.latestSig)) {
+        const chatModal = document.getElementById("chat-modal");
+        const isChatOpenWithSender =
+          chatModal?.style.display === "flex" &&
+          String(activeChatRecipientId || "").toLowerCase() === senderLower;
+
+        if (!isChatOpenWithSender) {
+          showToast(
+            `💬 ${info.latestSenderName || info.latestSender || t("messengerHeading")}`,
+            info.latestText || t("newMessageInMessenger"),
+            "info"
+          );
+        }
+      }
+      if (info.latestSig) {
+        knownUnreadMsgSignatures.add(info.latestSig);
+      }
+    }
+  }
 
   const badgeLabel = unreadCount > 99 ? "99+" : String(unreadCount);
   [navBadge, fabBadge].forEach((badgeEl) => {
@@ -8829,20 +10234,29 @@ async function refreshBellNotifications(showToastOnNew = false) {
   ]);
 }
 
-// Periodic Notification + Portal Config Sync
+// Periodic Portal Config Sync (Chats now sync live via onSnapshot)
 let lastSyncedConfigUpdatedAt = null;
 
 async function syncLivePortalConfig(forceReloadView = false, options = {}) {
   if (!currentRole) return;
+  const prevUpdatedAt =
+    lastSyncedConfigUpdatedAt !== null
+      ? lastSyncedConfigUpdatedAt
+      : (portalConfigCache?.updatedAt ?? null);
   const cfg = await loadPortalConfig(options);
   const cfgUpdatedAt = cfg?.updatedAt || "";
-  const changed = lastSyncedConfigUpdatedAt !== null && cfgUpdatedAt !== lastSyncedConfigUpdatedAt;
+  const changed = prevUpdatedAt !== null && cfgUpdatedAt !== prevUpdatedAt;
   lastSyncedConfigUpdatedAt = cfgUpdatedAt;
 
   if (!forceReloadView && !changed) {
     if (currentRole === "student" && currentUserId) {
       const checklistDoc = (await dbGetDoc("checklists", currentUserId, options)) || {};
-      renderStudentArcDeadlineAndBanner(checklistDoc.tasks || {}, checklistDoc.taskDocs || {}, cfg);
+      renderStudentArcDeadlineAndBanner(
+        checklistDoc.tasks || {},
+        checklistDoc.taskDocs || {},
+        cfg,
+        checklistDoc.arc_received === true
+      );
     }
     return;
   }
@@ -8860,11 +10274,13 @@ async function syncLivePortalConfig(forceReloadView = false, options = {}) {
 
 setInterval(() => {
   if (currentRole) {
-    refreshMessengerUnreadBadges(true, { silent: true });
     syncLivePortalConfig(false, { silent: true });
   }
 }, 4000);
 
-// Initialize Translations on Load
+// Initialize Translations & Register Service Worker for Mobile Notification Bar Alerts
 applyTranslations();
+registerKsuServiceWorker();
+syncPushPermissionBannerUI();
+
 

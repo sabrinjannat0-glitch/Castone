@@ -15,6 +15,18 @@ import {
   getAuth,
   connectAuthEmulator
 } from "https://www.gstatic.com/firebasejs/10.13.1/firebase-auth.js";
+import {
+  getFunctions,
+  connectFunctionsEmulator
+} from "https://www.gstatic.com/firebasejs/10.13.1/firebase-functions.js";
+import {
+  getStorage,
+  connectStorageEmulator
+} from "https://www.gstatic.com/firebasejs/10.13.1/firebase-storage.js";
+import {
+  getMessaging,
+  isSupported as isMessagingSupported
+} from "https://www.gstatic.com/firebasejs/10.13.1/firebase-messaging.js";
 
 // Your project's config, copied from the Firebase console.
 const firebaseConfig = {
@@ -29,11 +41,33 @@ const firebaseConfig = {
 // Start up Firebase with that config.
 const app = initializeApp(firebaseConfig);
 
-// Create the two connections the rest of our app will use:
-// db    -> talk to Firestore (save/load checklist data)
-// auth  -> talk to Authentication (login/signup)
+// Create the Firebase service instances used by the app:
+// db        -> talk to Firestore (save/load checklist data)
+// auth      -> talk to Authentication (login/sign-in)
+// functions -> talk to Cloud Functions (region asia-northeast3)
 export const db = getFirestore(app);
 export const auth = getAuth(app);
+export const functions = getFunctions(app, "asia-northeast3");
+export const storage = getStorage(app);
+
+// Firebase Cloud Messaging / Web Push public VAPID key (Firebase Console -> Cloud Messaging)
+export const WEB_PUSH_VAPID_PUBLIC_KEY =
+  "BCqYl2N1ku80OvmuteNHGz4zl0zCGL3OmpxFspfmjOakAHspVLZVxH0gEIbAer7L9AGLRYXsClUevGb8I1bKJ3o";
+
+let messagingPromise = null;
+export async function getKsuMessaging() {
+  if (messagingPromise) return messagingPromise;
+  messagingPromise = (async () => {
+    try {
+      const supported = await isMessagingSupported();
+      if (!supported) return null;
+      return getMessaging(app);
+    } catch (_) {
+      return null;
+    }
+  })();
+  return messagingPromise;
+}
 
 if (
   typeof window !== "undefined" &&
@@ -42,4 +76,6 @@ if (
 ) {
   connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
   connectFirestoreEmulator(db, "127.0.0.1", 8080);
+  connectFunctionsEmulator(functions, "127.0.0.1", 5001);
+  connectStorageEmulator(storage, "127.0.0.1", 9199);
 }

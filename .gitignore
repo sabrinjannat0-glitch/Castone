@@ -2,9 +2,13 @@ node_modules/
 *-debug.log
 .firebase/
 .DS_Store
+.env
 .env*
 *service-account*.json
 *serviceAccount*.json
+serviceAccountKey*.json
 *-firebase-adminsdk-*.json
 *.key.json
 *-key.json
+*credentials*.csv
+*-passwords*.csv

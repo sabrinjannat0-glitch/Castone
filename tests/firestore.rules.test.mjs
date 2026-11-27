@@ -134,25 +134,28 @@ async function seedBaseFakeData() {
       submittedAt: "2026-10-15T00:00:00.000Z"
     });
 
-    // Chats
+    // Chats (Phase 2B: summary-only parent doc + messages subcollection)
     await setDoc(doc(db, "chats", "a2024691204__m0001"), {
       participants: ["a2024691204", "m0001"],
+      lastMessageText: "Welcome fake message",
       lastSenderId: "m0001",
-      messages: [
-        {
-          senderId: "m0001",
-          recipientId: "a2024691204",
-          text: "Welcome fake message",
-          sentAt: "2026-10-02T00:00:00.000Z"
-        }
-      ],
-      updatedAt: "2026-10-02T00:00:00.000Z"
+      lastMessageAt: "2026-10-02T00:00:00.000Z",
+      updatedAt: "2026-10-02T00:00:00.000Z",
+      lastReadAt: { m0001: "2026-10-02T00:00:00.000Z" }
+    });
+    await setDoc(doc(db, "chats", "a2024691204__m0001", "messages", "msg_1"), {
+      senderId: "m0001",
+      recipientId: "a2024691204",
+      text: "Welcome fake message",
+      sentAt: "2026-10-02T00:00:00.000Z"
     });
     await setDoc(doc(db, "chats", "m0002__s0002"), {
       participants: ["m0002", "s0002"],
+      lastMessageText: "",
       lastSenderId: "m0002",
-      messages: [],
-      updatedAt: "2026-10-02T00:00:00.000Z"
+      lastMessageAt: "2026-10-02T00:00:00.000Z",
+      updatedAt: "2026-10-02T00:00:00.000Z",
+      lastReadAt: { m0002: "2026-10-02T00:00:00.000Z" }
     });
 
     // Urgent warnings
@@ -417,33 +420,42 @@ describe("KSU Compass Firestore Security Rules (Step 2)", () => {
     const mentor1Db = ksuUserDb("m0001");
     const adminDb = adminUserDb("uid_admin_fake_01");
 
-    // Student 1 <-> assigned Mentor 1 allowed
+    // Student 1 <-> assigned Mentor 1 allowed (subcollection message + parent summary update)
     await assertSucceeds(getDoc(doc(stu1Db, "chats", "a2024691204__m0001")));
     await assertSucceeds(getDoc(doc(mentor1Db, "chats", "a2024691204__m0001")));
+    await assertSucceeds(getDocs(collection(stu1Db, "chats", "a2024691204__m0001", "messages")));
+    await assertSucceeds(
+      setDoc(doc(stu1Db, "chats", "a2024691204__m0001", "messages", "msg_2"), {
+        senderId: "a2024691204",
+        recipientId: "m0001",
+        text: "Thank you mentor",
+        sentAt: "2026-10-02T01:00:00.000Z"
+      })
+    );
     await assertSucceeds(
       updateDoc(doc(stu1Db, "chats", "a2024691204__m0001"), {
-        participants: ["a2024691204", "m0001"],
+        lastMessageText: "Thank you mentor",
         lastSenderId: "a2024691204",
-        messages: [
-          {
-            senderId: "m0001",
-            recipientId: "a2024691204",
-            text: "Welcome fake message",
-            sentAt: "2026-10-02T00:00:00.000Z"
-          },
-          {
-            senderId: "a2024691204",
-            recipientId: "m0001",
-            text: "Thank you mentor",
-            sentAt: "2026-10-02T01:00:00.000Z"
-          }
-        ],
-        updatedAt: "2026-10-02T01:00:00.000Z"
+        lastMessageAt: "2026-10-02T01:00:00.000Z",
+        updatedAt: "2026-10-02T01:00:00.000Z",
+        "lastReadAt.a2024691204": "2026-10-02T01:00:00.000Z"
+      })
+    );
+    // Message updates are immutable; writing legacy messages array to parent fails
+    await assertFails(
+      updateDoc(doc(stu1Db, "chats", "a2024691204__m0001", "messages", "msg_2"), {
+        text: "Tampered message"
+      })
+    );
+    await assertFails(
+      updateDoc(doc(stu1Db, "chats", "a2024691204__m0001"), {
+        messages: [{ text: "Bloated array" }]
       })
     );
 
-    // Outsider reading another pair's chat is denied
+    // Outsider reading another pair's chat or messages subcollection is denied
     await assertFails(getDoc(doc(stu1Db, "chats", "m0002__s0002")));
+    await assertFails(getDocs(collection(stu1Db, "chats", "m0002__s0002", "messages")));
     await assertFails(getDoc(doc(mentor1Db, "chats", "m0002__s0002")));
     await assertFails(getDoc(doc(stu2Db, "chats", "a2024691204__m0001")));
 
@@ -452,21 +464,27 @@ describe("KSU Compass Firestore Security Rules (Step 2)", () => {
       setDoc(doc(stu1Db, "chats", "a2024691204__m0002"), {
         participants: ["a2024691204", "m0002"],
         lastSenderId: "a2024691204",
-        messages: []
+        lastMessageText: "Hi",
+        lastMessageAt: "2026-10-02T01:00:00.000Z",
+        updatedAt: "2026-10-02T01:00:00.000Z"
       })
     );
     await assertFails(
       setDoc(doc(stu1Db, "chats", "a2024691204__admin"), {
         participants: ["a2024691204", "admin"],
         lastSenderId: "a2024691204",
-        messages: []
+        lastMessageText: "Hi",
+        lastMessageAt: "2026-10-02T01:00:00.000Z",
+        updatedAt: "2026-10-02T01:00:00.000Z"
       })
     );
     await assertFails(
       setDoc(doc(stu1Db, "chats", "a2024691204__s0002"), {
         participants: ["a2024691204", "s0002"],
         lastSenderId: "a2024691204",
-        messages: []
+        lastMessageText: "Hi",
+        lastMessageAt: "2026-10-02T01:00:00.000Z",
+        updatedAt: "2026-10-02T01:00:00.000Z"
       })
     );
 
@@ -475,10 +493,28 @@ describe("KSU Compass Firestore Security Rules (Step 2)", () => {
       setDoc(doc(mentor1Db, "chats", "admin__m0001"), {
         participants: ["admin", "m0001"],
         lastSenderId: "m0001",
-        messages: []
+        lastMessageText: "Hello office",
+        lastMessageAt: "2026-10-02T01:00:00.000Z",
+        updatedAt: "2026-10-02T01:00:00.000Z",
+        lastReadAt: { m0001: "2026-10-02T01:00:00.000Z" }
       })
     );
     await assertSucceeds(getDoc(doc(adminDb, "chats", "admin__m0001")));
+
+    // Participant-scoped list queries allowed for Mentor, Student, Admin; cross-user list denied
+    await assertSucceeds(
+      getDocs(query(collection(mentor1Db, "chats"), where("participants", "array-contains", "m0001")))
+    );
+    await assertSucceeds(
+      getDocs(query(collection(stu1Db, "chats"), where("participants", "array-contains", "a2024691204")))
+    );
+    await assertSucceeds(
+      getDocs(query(collection(adminDb, "chats"), where("participants", "array-contains", "admin")))
+    );
+    await assertFails(
+      getDocs(query(collection(stu2Db, "chats"), where("participants", "array-contains", "a2024691204")))
+    );
+    await assertFails(getDocs(collection(mentor1Db, "chats")));
   });
 
   it("10. Settings, userSettings, urgentWarnings, and Admin full access", async () => {
@@ -501,6 +537,16 @@ describe("KSU Compass Firestore Security Rules (Step 2)", () => {
       })
     );
     await assertFails(getDoc(doc(stu1Db, "userSettings", "s0002")));
+
+    // Admin can read/write own userSettings/{uid}, denied on another user's userSettings
+    await assertSucceeds(
+      setDoc(doc(adminDb, "userSettings", "uid_admin_fake_01"), {
+        passwordChanged: true,
+        pushEnabled: true
+      })
+    );
+    await assertSucceeds(getDoc(doc(adminDb, "userSettings", "uid_admin_fake_01")));
+    await assertFails(getDoc(doc(adminDb, "userSettings", "a2024691204")));
 
     // Student can acknowledge own urgentWarning, cannot modify message or read another's warning
     await assertSucceeds(
@@ -542,11 +588,13 @@ describe("KSU Compass Firestore Security Rules (Step 2)", () => {
     const unauth = unauthDb();
     const adminDb = adminUserDb("uid_admin_fake_01");
 
-    // Student can update own checklist with allowlisted keys: tasks, arcStatus ('received' | 'not_received' | null), arcReportedAt, updatedAt
+    // Student can update own checklist with allowlisted keys: tasks, arcStatus, arcReportedAt, arc_received, arcReceivedAt, updatedAt
     await assertSucceeds(
       updateDoc(doc(stu1Db, "checklists", "a2024691204"), {
         arcStatus: "not_received",
         arcReportedAt: "2026-11-19T00:00:00.000Z",
+        arc_received: false,
+        arcReceivedAt: null,
         tasks: { housing: true, arc: false },
         updatedAt: "2026-11-19T00:00:00.000Z"
       })
@@ -555,6 +603,8 @@ describe("KSU Compass Firestore Security Rules (Step 2)", () => {
       updateDoc(doc(stu1Db, "checklists", "a2024691204"), {
         arcStatus: "received",
         arcReportedAt: "2026-11-19T01:00:00.000Z",
+        arc_received: true,
+        arcReceivedAt: "2026-11-19T01:00:00.000Z",
         tasks: { housing: true, arc: true },
         updatedAt: "2026-11-19T01:00:00.000Z"
       })
@@ -562,8 +612,22 @@ describe("KSU Compass Firestore Security Rules (Step 2)", () => {
     await assertSucceeds(
       updateDoc(doc(stu1Db, "checklists", "a2024691204"), {
         arcStatus: null,
+        arc_received: false,
+        arcReceivedAt: null,
         tasks: { housing: true, arc: false },
         updatedAt: "2026-11-19T02:00:00.000Z"
+      })
+    );
+
+    // Student cannot set invalid arc_received or arcReceivedAt types
+    await assertFails(
+      updateDoc(doc(stu1Db, "checklists", "a2024691204"), {
+        arc_received: "yes"
+      })
+    );
+    await assertFails(
+      updateDoc(doc(stu1Db, "checklists", "a2024691204"), {
+        arcReceivedAt: 123456
       })
     );
 
@@ -657,4 +721,369 @@ describe("KSU Compass Firestore Security Rules (Step 2)", () => {
     // Admin can read all checklists
     await assertSucceeds(getDocs(collection(adminDb, "checklists")));
   });
+
+  it("12. FILES_ENABLED rules: student can upload pending taskDocs only, and Mentor/Admin reportFiles access is scoped", async () => {
+    const stu1Db = ksuUserDb("a2024691204");
+    const mentor1Db = ksuUserDb("m0001");
+    const mentor2Db = ksuUserDb("m0002");
+    const adminDb = adminUserDb("uid_admin_fake_01");
+
+    await assertSucceeds(
+      updateDoc(doc(stu1Db, "checklists", "a2024691204"), {
+        tasks: { housing: true },
+        taskDocs: {
+          housing: {
+            fileName: "dorm.pdf",
+            fileType: "application/pdf",
+            dataUrl: "data:application/pdf;base64,ZmFrZQ==",
+            status: "pending",
+            note: "",
+            targetReviewer: "mentor",
+            uploadedAt: "2026-11-24T00:00:00.000Z"
+          }
+        },
+        updatedAt: "2026-11-24T00:00:00.000Z"
+      })
+    );
+
+    // Mentor can create and read own reportFiles, denied on other mentor's; Student denied
+    await assertSucceeds(
+      setDoc(doc(mentor1Db, "reportFiles", "pdf_m0001_2026-10_s1"), {
+        fileId: "pdf_m0001_2026-10_s1",
+        mentorId: "m0001",
+        month: "2026-10",
+        name: "Session1.pdf",
+        dataUrl: "data:application/pdf;base64,ZmFrZQ=="
+      })
+    );
+    await assertSucceeds(getDoc(doc(mentor1Db, "reportFiles", "pdf_m0001_2026-10_s1")));
+    await assertSucceeds(getDoc(doc(adminDb, "reportFiles", "pdf_m0001_2026-10_s1")));
+    await assertFails(getDoc(doc(mentor2Db, "reportFiles", "pdf_m0001_2026-10_s1")));
+    await assertFails(getDoc(doc(stu1Db, "reportFiles", "pdf_m0001_2026-10_s1")));
+    await assertFails(
+      setDoc(doc(stu1Db, "reportFiles", "pdf_stu_fake"), {
+        mentorId: "a2024691204",
+        dataUrl: "data:application/pdf;base64,ZmFrZQ=="
+      })
+    );
+  });
+
+  it("12) Phase 2B chats & taskDocs: allows per-user lastReadAt updates, subcollection messages (immutable), mentor_id threads, and metadata-only storagePath taskDocs while blocking spoofing", async () => {
+    const stu1Db = ksuUserDb("a2024691204");
+    const stu2Db = ksuUserDb("s0002");
+    const mentor1Db = ksuUserDb("m0001");
+    const mentor2Db = ksuUserDb("m0002");
+    const adminDb = adminUserDb("uid_admin_fake_01");
+
+    // Seed admin__m0001 (Phase 2B format) plus student using snake_case/uppercase mentor_id ("M0001")
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await setDoc(doc(db, "chats", "admin__m0001"), {
+        participants: ["admin", "m0001"],
+        lastMessageText: "Admin unread notice",
+        lastSenderId: "admin",
+        lastMessageAt: "2026-10-03T00:00:00.000Z",
+        updatedAt: "2026-10-03T00:00:00.000Z",
+        lastReadAt: { admin: "2026-10-03T00:00:00.000Z" }
+      });
+      await setDoc(doc(db, "chats", "admin__m0001", "messages", "msg_admin_1"), {
+        senderId: "admin",
+        recipientId: "m0001",
+        text: "Admin unread notice",
+        sentAt: "2026-10-03T00:00:00.000Z"
+      });
+      await setDoc(doc(db, "roster", "a2024100103"), {
+        id: "a2024100103",
+        name: "Student With SnakeCase Mentor",
+        role: "student",
+        department: "CS",
+        mentor_id: "M0001"
+      });
+      await setDoc(doc(db, "checklists", "a2024100103"), {
+        name: "Student With SnakeCase Mentor",
+        role: "student",
+        mentor_id: "M0001",
+        tasks: { arc: false }
+      });
+    });
+
+    // Student a2024691204 marks own lastReadAt key cleanly (without overwriting m0001's key)
+    await assertSucceeds(
+      updateDoc(doc(stu1Db, "chats", "a2024691204__m0001"), {
+        "lastReadAt.a2024691204": "2026-10-04T00:00:00.000Z",
+        updatedAt: "2026-10-04T00:00:00.000Z"
+      })
+    );
+
+    // Mentor m0001 marks own lastReadAt key cleanly on admin__m0001, and Admin can mark admin key
+    await assertSucceeds(
+      updateDoc(doc(mentor1Db, "chats", "admin__m0001"), {
+        "lastReadAt.m0001": "2026-10-04T00:00:00.000Z",
+        updatedAt: "2026-10-04T00:00:00.000Z"
+      })
+    );
+    await assertSucceeds(
+      updateDoc(doc(adminDb, "chats", "admin__m0001"), {
+        "lastReadAt.admin": "2026-10-04T00:05:00.000Z",
+        updatedAt: "2026-10-04T00:05:00.000Z"
+      })
+    );
+
+    // Participant CANNOT overwrite another participant's lastReadAt key, spoof lastSenderId, or write messages[] on parent
+    await assertFails(
+      updateDoc(doc(stu1Db, "chats", "a2024691204__m0001"), {
+        "lastReadAt.m0001": "2026-10-04T00:01:00.000Z",
+        updatedAt: "2026-10-04T00:01:00.000Z"
+      })
+    );
+    await assertFails(
+      updateDoc(doc(stu1Db, "chats", "a2024691204__m0001"), {
+        lastSenderId: "m0001",
+        lastMessageText: "Spoofed message",
+        lastMessageAt: "2026-10-04T00:02:00.000Z",
+        updatedAt: "2026-10-04T00:02:00.000Z"
+      })
+    );
+    await assertFails(
+      updateDoc(doc(stu1Db, "chats", "a2024691204__m0001"), {
+        messages: [{ text: "Disallowed array" }],
+        updatedAt: "2026-10-04T00:03:00.000Z"
+      })
+    );
+    await assertFails(
+      setDoc(doc(stu1Db, "chats", "a2024691204__m0001", "messages", "msg_spoof"), {
+        senderId: "m0001",
+        recipientId: "a2024691204",
+        text: "Spoofed sender in subcollection",
+        sentAt: "2026-10-04T00:04:00.000Z"
+      })
+    );
+    await assertFails(
+      updateDoc(doc(stu2Db, "chats", "a2024691204__m0001"), {
+        "lastReadAt.s0002": "2026-10-04T00:03:00.000Z",
+        updatedAt: "2026-10-04T00:03:00.000Z"
+      })
+    );
+
+    // Student a2024100103 (mentor_id: "M0001") <-> Mentor m0001 full workflow + metadata-only taskDocs
+    const stuSnakeDb = ksuUserDb("a2024100103");
+    await assertSucceeds(getDoc(doc(stuSnakeDb, "roster", "m0001")));
+    await assertSucceeds(getDoc(doc(mentor1Db, "roster", "a2024100103")));
+    await assertSucceeds(
+      setDoc(doc(stuSnakeDb, "chats", "a2024100103__m0001"), {
+        participants: ["a2024100103", "m0001"],
+        lastMessageText: "Hello mentor via mentor_id",
+        lastSenderId: "a2024100103",
+        lastMessageAt: "2026-10-05T00:00:00.000Z",
+        updatedAt: "2026-10-05T00:00:00.000Z",
+        lastReadAt: { a2024100103: "2026-10-05T00:00:00.000Z" }
+      })
+    );
+    await assertSucceeds(
+      setDoc(doc(stuSnakeDb, "chats", "a2024100103__m0001", "messages", "msg_s_1"), {
+        senderId: "a2024100103",
+        recipientId: "m0001",
+        text: "Hello mentor via mentor_id",
+        sentAt: "2026-10-05T00:00:00.000Z"
+      })
+    );
+    await assertSucceeds(getDoc(doc(mentor1Db, "chats", "a2024100103__m0001")));
+    await assertSucceeds(getDocs(collection(mentor1Db, "chats", "a2024100103__m0001", "messages")));
+    await assertSucceeds(
+      updateDoc(doc(mentor1Db, "chats", "a2024100103__m0001"), {
+        "lastReadAt.m0001": "2026-10-05T00:01:00.000Z",
+        updatedAt: "2026-10-05T00:01:00.000Z"
+      })
+    );
+    await assertSucceeds(
+      updateDoc(doc(stuSnakeDb, "checklists", "a2024100103"), {
+        tasks: { housing: true, arc: false },
+        taskDocs: {
+          housing: {
+            fileName: "lease.pdf",
+            contentType: "application/pdf",
+            size: 4096,
+            storagePath: "taskProofs/a2024100103/housing/lease.pdf",
+            status: "pending",
+            uploadedAt: "2026-10-05T00:00:00.000Z"
+          }
+        },
+        updatedAt: "2026-10-05T00:00:00.000Z"
+      })
+    );
+    await assertFails(getDoc(doc(stu2Db, "chats", "a2024100103__m0001")));
+    await assertFails(getDoc(doc(mentor2Db, "chats", "a2024100103__m0001")));
+    await assertSucceeds(getDoc(doc(adminDb, "roster", "a2024100103")));
+  });
+
+  it("13) userSettings rules: student/mentor can clear mustChangePassword only with passwordChanged=true; push merges preserve lock; spoofing/delete blocked", async () => {
+    const stu1Db = ksuUserDb("a2024691204");
+    const stu2Db = ksuUserDb("s0002");
+    const mentor1Db = ksuUserDb("m0001");
+    const adminDb = adminUserDb("uid_admin_fake_01");
+
+    // Seed temporary-password lock on a2024691204 and m0001 as Cloud Functions Admin SDK does
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await setDoc(doc(db, "userSettings", "a2024691204"), {
+        mustChangePassword: true,
+        passwordChanged: false,
+        updatedAt: "2026-11-28T00:00:00.000Z"
+      });
+      await setDoc(doc(db, "userSettings", "m0001"), {
+        mustChangePassword: true,
+        passwordChanged: false,
+        updatedAt: "2026-11-28T00:00:00.000Z"
+      });
+    });
+
+    // Student & mentor can read own mustChangePassword status
+    const stuSnap = await assertSucceeds(getDoc(doc(stu1Db, "userSettings", "a2024691204")));
+    if (stuSnap.data()?.mustChangePassword !== true) {
+      throw new Error("Expected mustChangePassword=true on stuSnap");
+    }
+    await assertSucceeds(getDoc(doc(mentor1Db, "userSettings", "m0001")));
+
+    // Student cannot clear mustChangePassword without setting passwordChanged=true
+    await assertFails(
+      updateDoc(doc(stu1Db, "userSettings", "a2024691204"), {
+        mustChangePassword: false
+      })
+    );
+    await assertFails(
+      updateDoc(doc(stu1Db, "userSettings", "a2024691204"), {
+        mustChangePassword: false,
+        passwordChanged: false
+      })
+    );
+    await assertFails(
+      setDoc(doc(stu2Db, "userSettings", "s0002"), {
+        mustChangePassword: true,
+        passwordChanged: false
+      })
+    );
+
+    // Updating non-password fields (like push settings) succeeds while mustChangePassword stays untouched
+    await assertSucceeds(
+      setDoc(
+        doc(stu1Db, "userSettings", "a2024691204"),
+        { pushEnabled: true, pushPermission: "granted" },
+        { merge: true }
+      )
+    );
+
+    // Completing password change sets mustChangePassword=false and passwordChanged=true cleanly
+    await assertSucceeds(
+      setDoc(
+        doc(stu1Db, "userSettings", "a2024691204"),
+        {
+          mustChangePassword: false,
+          passwordChanged: true,
+          updatedAt: "2026-11-28T00:05:00.000Z"
+        },
+        { merge: true }
+      )
+    );
+    await assertSucceeds(
+      setDoc(
+        doc(mentor1Db, "userSettings", "m0001"),
+        {
+          mustChangePassword: false,
+          passwordChanged: true,
+          updatedAt: "2026-11-28T00:05:00.000Z"
+        },
+        { merge: true }
+      )
+    );
+
+    // Deletion and cross-user client reads/writes remain blocked
+    await assertFails(deleteDoc(doc(stu1Db, "userSettings", "a2024691204")));
+    await assertFails(deleteDoc(doc(adminDb, "userSettings", "a2024691204")));
+    await assertFails(
+      setDoc(doc(stu2Db, "userSettings", "a2024691204"), {
+        mustChangePassword: false,
+        passwordChanged: true
+      })
+    );
+  });
+
+  it("14) Phase 3 FCM userSettings rules: allow <= 5 fcmTokens and en/ko lang; block > 5 tokens, invalid lang, and cross-user writes", async () => {
+    const stu1Db = ksuUserDb("a2024691204");
+    const stu2Db = ksuUserDb("s0002");
+    const mentor1Db = ksuUserDb("m0001");
+    const adminDb = adminUserDb("uid_admin_fake_01");
+
+    // Student, mentor, and admin can save up to 5 fcmTokens and en/ko lang on own doc
+    await assertSucceeds(
+      setDoc(
+        doc(stu1Db, "userSettings", "a2024691204"),
+        {
+          fcmTokens: ["tok_1", "tok_2", "tok_3", "tok_4", "tok_5"],
+          lang: "ko",
+          pushEnabled: true,
+          pushPermission: "granted"
+        },
+        { merge: true }
+      )
+    );
+    await assertSucceeds(
+      setDoc(
+        doc(mentor1Db, "userSettings", "m0001"),
+        {
+          fcmTokens: ["m_tok_1"],
+          lang: "en",
+          pushEnabled: true
+        },
+        { merge: true }
+      )
+    );
+    await assertSucceeds(
+      setDoc(
+        doc(adminDb, "userSettings", "uid_admin_fake_01"),
+        {
+          fcmTokens: ["adm_tok_1"],
+          lang: "en"
+        },
+        { merge: true }
+      )
+    );
+
+    // Reject > 5 FCM tokens (max 5 devices)
+    await assertFails(
+      setDoc(
+        doc(stu1Db, "userSettings", "a2024691204"),
+        {
+          fcmTokens: ["t1", "t2", "t3", "t4", "t5", "t6"]
+        },
+        { merge: true }
+      )
+    );
+
+    // Reject non-list fcmTokens and unsupported lang values
+    await assertFails(
+      setDoc(
+        doc(stu1Db, "userSettings", "a2024691204"),
+        { fcmTokens: "not_an_array" },
+        { merge: true }
+      )
+    );
+    await assertFails(
+      setDoc(
+        doc(stu1Db, "userSettings", "a2024691204"),
+        { lang: "fr" },
+        { merge: true }
+      )
+    );
+
+    // Reject cross-user reads/writes of fcmTokens
+    await assertFails(getDoc(doc(stu2Db, "userSettings", "a2024691204")));
+    await assertFails(
+      setDoc(
+        doc(stu2Db, "userSettings", "a2024691204"),
+        { fcmTokens: ["hijack_tok"] },
+        { merge: true }
+      )
+    );
+  });
 });
+

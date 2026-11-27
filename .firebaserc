@@ -1,0 +1,8 @@
+{
+  "projects": {
+    "default": "onboarding-checklist-98f44",
+    "firebase deploy --only firestore:rules": "onboarding-checklist-98f44"
+  },
+  "targets": {},
+  "etags": {}
+}

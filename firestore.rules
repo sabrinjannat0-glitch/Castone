@@ -6,21 +6,24 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    // personId() returns a value ONLY when request.auth.token.email ends with "@ksu.local"
+    // personId() extracts the lowercased ID before '@' (call only after isKsuLocal() or guard)
     function isKsuLocal() {
       return isSignedIn()
         && request.auth.token.email is string
-        && request.auth.token.email.lower().split('@').size() == 2
-        && request.auth.token.email.lower().split('@')[1] == 'ksu.local';
+        && request.auth.token.email.lower().matches('^[^@]+@ksu\\.local$');
     }
 
     function personId() {
-      return isKsuLocal() ? request.auth.token.email.lower().split('@')[0] : null;
+      return request.auth.token.email.lower().split('@')[0];
     }
 
     function isAdmin() {
       return isSignedIn()
         && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function rosterExists(id) {
+      return exists(/databases/$(database)/documents/roster/$(id));
     }
 
     function rosterDoc(id) {
@@ -32,59 +35,142 @@ service cloud.firestore {
     }
 
     function isStudent() {
-      return isKsuLocal() && myRoster().role == 'student';
+      return isKsuLocal() && myRoster().get('role', '') == 'student';
     }
 
     function isMentor() {
-      return isKsuLocal() && myRoster().role == 'mentor';
+      return isKsuLocal() && myRoster().get('role', '') == 'mentor';
+    }
+
+    function assignedMentorId(data) {
+      let m = data.get('mentorId', '');
+      let m2 = data.get('mentor_id', '');
+      return (m is string && m != '')
+        ? m.lower()
+        : ((m2 is string && m2 != '') ? m2.lower() : '');
+    }
+
+    function checklistDocExists(id) {
+      return exists(/databases/$(database)/documents/checklists/$(id));
+    }
+
+    function checklistDocData(id) {
+      return get(/databases/$(database)/documents/checklists/$(id)).data;
+    }
+
+    function studentAssignedMentorFor(myId, rosterData) {
+      let fromRoster = assignedMentorId(rosterData);
+      return fromRoster != ''
+        ? fromRoster
+        : (checklistDocExists(myId) ? assignedMentorId(checklistDocData(myId)) : '');
+    }
+
+    function studentAssignedMentorId() {
+      let me = personId();
+      return studentAssignedMentorFor(me, rosterDoc(me).data);
     }
 
     function otherParticipant(participants, me) {
       return participants[0] == me ? participants[1] : participants[0];
     }
 
-    function isValidStudentChat(participants) {
-      return isStudent()
-        && participants is list
-        && participants.size() == 2
-        && personId() in participants
-        && myRoster().mentorId is string
-        && myRoster().mentorId != ''
-        && myRoster().mentorId in participants
-        && !('admin' in participants);
+    function isAssignedStudentForMentor(stuId, mId) {
+      let stuData = rosterExists(stuId) ? rosterDoc(stuId).data : null;
+      return (stuData != null && stuData.get('role', '') == 'student' && assignedMentorId(stuData) == mId)
+        || (checklistDocExists(stuId) && assignedMentorId(checklistDocData(stuId)) == mId);
     }
 
-    function isAssignedStudentData(stuData, mId) {
-      return stuData.role == 'student' && stuData.mentorId == mId;
+    function isValidStudentChatFor(parts, me) {
+      let r = rosterDoc(me).data;
+      let assigned = studentAssignedMentorFor(me, r);
+      return r.get('role', '') == 'student'
+        && parts is list
+        && parts.size() == 2
+        && me in parts
+        && assigned != ''
+        && assigned in parts
+        && !('admin' in parts);
+    }
+
+    function isValidStudentChat(participants) {
+      return isKsuLocal() && isValidStudentChatFor(participants, personId());
+    }
+
+    function isValidMentorChatFor(parts, me) {
+      let r = rosterDoc(me).data;
+      return r.get('role', '') == 'mentor'
+        && parts is list
+        && parts.size() == 2
+        && me in parts
+        && ('admin' in parts || isAssignedStudentForMentor(otherParticipant(parts, me), me));
     }
 
     function isValidMentorChat(participants) {
-      return isMentor()
-        && participants is list
-        && participants.size() == 2
-        && personId() in participants
-        && (
-          'admin' in participants ||
-          isAssignedStudentData(rosterDoc(otherParticipant(participants, personId())).data, personId())
-        );
+      return isKsuLocal() && isValidMentorChatFor(participants, personId());
     }
 
     function isValidAdminChat(participants) {
+      let other = (participants is list && participants.size() == 2) ? otherParticipant(participants, 'admin') : '';
       return isAdmin()
         && participants is list
         && participants.size() == 2
         && 'admin' in participants
-        && rosterDoc(otherParticipant(participants, 'admin')).data.role == 'mentor';
+        && other != ''
+        && rosterExists(other)
+        && rosterDoc(other).data.get('role', '') == 'mentor';
     }
 
     function isSenderValidForKsuUser(data) {
-      return (!('lastSenderId' in data) || data.lastSenderId == personId())
-        && (!('senderId' in data) || data.senderId == personId());
+      let me = personId();
+      return (!('lastSenderId' in data) || data.lastSenderId == me)
+        && (!('senderId' in data) || data.senderId == me);
     }
 
     function isSenderValidForAdmin(data) {
       return (!('lastSenderId' in data) || data.lastSenderId == 'admin' || data.lastSenderId == request.auth.uid)
         && (!('senderId' in data) || data.senderId == 'admin' || data.senderId == request.auth.uid);
+    }
+
+    function isValidChatParentKeys(data) {
+      return data.keys().hasOnly([
+        'participants',
+        'lastMessageText',
+        'lastSenderId',
+        'lastMessageAt',
+        'updatedAt',
+        'lastReadAt'
+      ]);
+    }
+
+    function isValidLastReadAtOnCreate(data, myKey) {
+      return !('lastReadAt' in data)
+        || (data.lastReadAt is map && data.lastReadAt.keys().hasOnly([myKey]));
+    }
+
+    function isOnlyMyLastReadAtChanged(newData, oldData, myKey) {
+      let changedParentKeys = newData.diff(oldData).affectedKeys();
+      let hadMap = ('lastReadAt' in oldData) && (oldData.lastReadAt is map);
+      return !changedParentKeys.hasAny(['lastReadAt'])
+        || (
+          newData.get('lastReadAt', {}) is map
+          && (hadMap
+            ? newData.lastReadAt.diff(oldData.lastReadAt).affectedKeys().hasOnly([myKey])
+            : newData.lastReadAt.keys().hasOnly([myKey]))
+        );
+    }
+
+    function isValidChatParentUpdate(newData, oldData, myKey) {
+      let affected = newData.diff(oldData).affectedKeys();
+      return newData.participants == oldData.participants
+        && isValidChatParentKeys(newData)
+        && isOnlyMyLastReadAtChanged(newData, oldData, myKey)
+        && (
+          affected.hasOnly(['lastReadAt', 'updatedAt'])
+          || (
+            affected.hasOnly(['lastMessageText', 'lastSenderId', 'lastMessageAt', 'updatedAt', 'lastReadAt'])
+            && (!('lastSenderId' in newData) || newData.lastSenderId == myKey)
+          )
+        );
     }
 
     // 1. admins/{uid}: Signed-in user can read ONLY their own doc; no client writes
@@ -99,16 +185,20 @@ service cloud.firestore {
     // - Student/Mentor: get own doc; student can get assigned mentor's doc; mentor can get assigned students' docs; no list for non-admins
     match /roster/{docPersonId} {
       allow get: if isAdmin()
-        || (isKsuLocal() && personId() == docPersonId && resource != null)
-        || (isStudent() && myRoster().mentorId == docPersonId && resource.data.role == 'mentor')
-        || (isMentor() && resource.data.role == 'student' && resource.data.mentorId == personId());
+        || (isKsuLocal() && (
+          (personId() == docPersonId && resource != null)
+          || (isStudent() && studentAssignedMentorId() == docPersonId && (resource == null || resource.data.get('role', '') == 'mentor'))
+          || (isMentor() && (
+            (resource != null && resource.data.get('role', '') == 'student' && assignedMentorId(resource.data) == personId())
+            || (resource == null && checklistDocExists(docPersonId) && assignedMentorId(checklistDocData(docPersonId)) == personId())
+          ))
+        ));
       allow list: if isAdmin();
       allow write: if isAdmin();
     }
 
     // 3. checklists/{docPersonId}:
-    // - Student: read own checklist; create own checklist only if mentorId matches roster and arcStatus is valid;
-    //   update only allowlisted keys (tasks, arcStatus in ['received', 'not_received', null], arcReportedAt, updatedAt)
+    // - Student: read own checklist; create/update allowlisted keys including pending-only taskDocs when FILES_ENABLED
     // - Mentor: read checklists where resource.data.mentorId == personId(); update only status/review fields (taskDocs, tasks, updatedAt — cannot write arcStatus)
     // - Admin: full read/write
     match /checklists/{docPersonId} {
@@ -117,31 +207,64 @@ service cloud.firestore {
           || request.resource.data.arcStatus in ['received', 'not_received', null];
       }
 
-      allow get, list: if isAdmin()
+      function isValidArcReceivedFields() {
+        return (!('arc_received' in request.resource.data) || request.resource.data.arc_received is bool)
+          && (!('arcReceivedAt' in request.resource.data) || request.resource.data.arcReceivedAt == null || request.resource.data.arcReceivedAt is string);
+      }
+
+      function isPendingStudentTaskEntry(newDocs, oldDocs, k) {
+        return !(k in newDocs)
+          || (oldDocs is map && k in oldDocs && newDocs[k] == oldDocs[k])
+          || (newDocs[k] is map && newDocs[k].get('status', 'pending') == 'pending');
+      }
+
+      function isValidStudentTaskDocs(newDocs, oldDocs) {
+        return newDocs is map
+          && newDocs.keys().hasOnly(['housing', 'arc', 'phone', 'bank', 'insurance', 'lms', 'library', 'transport'])
+          && isPendingStudentTaskEntry(newDocs, oldDocs, 'housing')
+          && isPendingStudentTaskEntry(newDocs, oldDocs, 'arc')
+          && isPendingStudentTaskEntry(newDocs, oldDocs, 'phone')
+          && isPendingStudentTaskEntry(newDocs, oldDocs, 'bank')
+          && isPendingStudentTaskEntry(newDocs, oldDocs, 'insurance')
+          && isPendingStudentTaskEntry(newDocs, oldDocs, 'lms')
+          && isPendingStudentTaskEntry(newDocs, oldDocs, 'library')
+          && isPendingStudentTaskEntry(newDocs, oldDocs, 'transport');
+      }
+
+      allow get: if isAdmin()
         || (isStudent() && personId() == docPersonId)
-        || (isMentor() && resource.data.mentorId == personId());
+        || (isMentor() && assignedMentorId(resource.data) == personId());
+
+      allow list: if isAdmin()
+        || (isStudent() && personId() == docPersonId)
+        || (isMentor() && resource.data.mentorId == personId())
+        || (isMentor() && resource.data.mentor_id == personId());
 
       allow create: if isAdmin()
         || (
           isStudent()
           && personId() == docPersonId
-          && request.resource.data.get('mentorId', '') == myRoster().get('mentorId', '')
+          && request.resource.data.get('mentorId', '').lower() == studentAssignedMentorId()
           && (!('role' in request.resource.data) || request.resource.data.role == 'student')
-          && request.resource.data.keys().hasOnly(['name', 'role', 'mentorId', 'tasks', 'arcStatus', 'arcReportedAt', 'createdAt', 'updatedAt'])
+          && request.resource.data.keys().hasOnly(['name', 'role', 'mentorId', 'tasks', 'taskDocs', 'arcStatus', 'arcReportedAt', 'arc_received', 'arcReceivedAt', 'createdAt', 'updatedAt'])
           && isValidArcStatusField()
+          && isValidArcReceivedFields()
+          && (!('taskDocs' in request.resource.data) || isValidStudentTaskDocs(request.resource.data.taskDocs, {}))
         );
 
       allow update: if isAdmin()
         || (
           isStudent()
           && personId() == docPersonId
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['tasks', 'arcStatus', 'arcReportedAt', 'updatedAt'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['tasks', 'taskDocs', 'arcStatus', 'arcReportedAt', 'arc_received', 'arcReceivedAt', 'updatedAt'])
           && isValidArcStatusField()
+          && isValidArcReceivedFields()
+          && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['taskDocs']) || isValidStudentTaskDocs(request.resource.data.taskDocs, resource.data.get('taskDocs', {})))
         )
         || (
           isMentor()
-          && resource.data.mentorId == personId()
-          && request.resource.data.mentorId == resource.data.mentorId
+          && assignedMentorId(resource.data) == personId()
+          && request.resource.data.get('mentorId', '') == resource.data.get('mentorId', '')
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['taskDocs', 'tasks', 'updatedAt'])
         );
 
@@ -174,48 +297,57 @@ service cloud.firestore {
     // - Student <-> admin and student <-> student are forbidden
     match /chats/{channelId} {
       function effectiveParticipants() {
-        return resource == null ? channelId.split('__') : resource.data.participants;
+        return (resource != null && 'participants' in resource.data && resource.data.participants is list)
+          ? resource.data.participants
+          : channelId.lower().split('__');
       }
 
-      allow get: if isValidStudentChat(effectiveParticipants())
-        || isValidMentorChat(effectiveParticipants())
-        || isValidAdminChat(effectiveParticipants());
+      function isAuthorizedChatParticipants(parts) {
+        return isValidStudentChat(parts)
+          || isValidMentorChat(parts)
+          || isValidAdminChat(parts);
+      }
 
-      allow list: if isValidStudentChat(resource.data.participants)
-        || (isMentor() && resource.data.participants is list && personId() in resource.data.participants)
-        || (isAdmin() && resource.data.participants is list && 'admin' in resource.data.participants);
+      allow get: if isAuthorizedChatParticipants(effectiveParticipants());
 
-      allow create: if (
-          (isValidStudentChat(request.resource.data.participants) || isValidMentorChat(request.resource.data.participants))
-          && isSenderValidForKsuUser(request.resource.data)
-        ) || (
-          isValidAdminChat(request.resource.data.participants)
-          && isSenderValidForAdmin(request.resource.data)
+      allow list: if ((isStudent() || isMentor()) && personId() in resource.data.participants)
+        || (isAdmin() && 'admin' in resource.data.participants);
+
+      allow create: if isValidChatParentKeys(request.resource.data)
+        && (
+          (
+            (isValidStudentChat(request.resource.data.participants) || isValidMentorChat(request.resource.data.participants))
+            && isSenderValidForKsuUser(request.resource.data)
+            && isValidLastReadAtOnCreate(request.resource.data, personId())
+          ) || (
+            isValidAdminChat(request.resource.data.participants)
+            && isSenderValidForAdmin(request.resource.data)
+            && isValidLastReadAtOnCreate(request.resource.data, 'admin')
+          )
         );
 
-      allow update: if (
-          (isValidStudentChat(request.resource.data.participants) || isValidMentorChat(request.resource.data.participants))
-          && request.resource.data.participants == resource.data.participants
-          && (!('messages' in resource.data) || (request.resource.data.messages is list && request.resource.data.messages.size() >= resource.data.messages.size()))
-          && isSenderValidForKsuUser(request.resource.data)
-        ) || (
-          isValidAdminChat(request.resource.data.participants)
-          && request.resource.data.participants == resource.data.participants
-          && isSenderValidForAdmin(request.resource.data)
+      allow update: if request.resource.data.participants == resource.data.participants
+        && isValidChatParentKeys(request.resource.data)
+        && (
+          (
+            (isValidStudentChat(request.resource.data.participants) || isValidMentorChat(request.resource.data.participants))
+            && isValidChatParentUpdate(request.resource.data, resource.data, personId())
+          ) || (
+            isValidAdminChat(request.resource.data.participants)
+            && isValidChatParentUpdate(request.resource.data, resource.data, 'admin')
+          )
         );
 
       allow delete: if isAdmin();
 
       match /messages/{messageId} {
-        allow get, list: if isValidStudentChat(channelId.split('__'))
-          || isValidMentorChat(channelId.split('__'))
-          || isValidAdminChat(channelId.split('__'));
+        allow get, list: if isAuthorizedChatParticipants(channelId.lower().split('__'));
 
         allow create: if (
-            (isValidStudentChat(channelId.split('__')) || isValidMentorChat(channelId.split('__')))
+            (isValidStudentChat(channelId.lower().split('__')) || isValidMentorChat(channelId.lower().split('__')))
             && request.resource.data.senderId == personId()
           ) || (
-            isValidAdminChat(channelId.split('__'))
+            isValidAdminChat(channelId.lower().split('__'))
             && (request.resource.data.senderId == request.auth.uid || request.resource.data.senderId == 'admin')
           );
 
@@ -243,11 +375,32 @@ service cloud.firestore {
     }
 
     // 7. userSettings/{docPersonId}:
-    // - User can read and write ONLY their own doc
+    // - User can read and write ONLY their own doc (Student/Mentor by personId, Admin by UID)
+    // - Non-admin users cannot clear mustChangePassword without setting passwordChanged = true
     match /userSettings/{docPersonId} {
-      allow read, write: if isKsuLocal()
-        && personId() == docPersonId
-        && (isStudent() || isMentor());
+      function isValidUserSettingsWrite(newData, oldData) {
+        let changingMustChange = (oldData == null)
+          ? ('mustChangePassword' in newData)
+          : newData.diff(oldData).affectedKeys().hasAny(['mustChangePassword']);
+        return (!('passwordChanged' in newData) || newData.passwordChanged is bool)
+          && (!('mustChangePassword' in newData) || newData.mustChangePassword is bool)
+          && (!('fcmTokens' in newData) || (newData.fcmTokens is list && newData.fcmTokens.size() <= 5))
+          && (!('lang' in newData) || newData.lang in ['en', 'ko'])
+          && (!changingMustChange || (newData.get('mustChangePassword', true) == false && newData.get('passwordChanged', false) == true));
+      }
+
+      allow read: if (isAdmin() && request.auth.uid == docPersonId)
+        || (isKsuLocal() && personId() == docPersonId && (isStudent() || isMentor()));
+
+      allow create: if ((isAdmin() && request.auth.uid == docPersonId)
+          || (isKsuLocal() && personId() == docPersonId && (isStudent() || isMentor())))
+        && isValidUserSettingsWrite(request.resource.data, null);
+
+      allow update: if ((isAdmin() && request.auth.uid == docPersonId)
+          || (isKsuLocal() && personId() == docPersonId && (isStudent() || isMentor())))
+        && isValidUserSettingsWrite(request.resource.data, resource.data);
+
+      allow delete: if false;
     }
 
     // 8. settings/{docId} (portalConfig):
@@ -262,6 +415,15 @@ service cloud.firestore {
     match /announcements/{annId} {
       allow get, list: if isAdmin() || (isKsuLocal() && (isStudent() || isMentor()));
       allow write: if isAdmin();
+    }
+
+    // 10. reportFiles/{fileId}:
+    // - Mentor: create/read own session PDF vault backups; no overwrite/update
+    // - Admin: full read/write
+    match /reportFiles/{fileId} {
+      allow get, list: if isAdmin() || (isMentor() && resource.data.mentorId == personId());
+      allow create: if isAdmin() || (isMentor() && request.resource.data.mentorId == personId());
+      allow update, delete: if isAdmin();
     }
 
     // Default deny everything else
