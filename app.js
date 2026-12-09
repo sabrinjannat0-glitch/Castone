@@ -37,14 +37,41 @@ import {
 import {
   ref as storageRef,
   uploadBytes,
+  getBytes,
   getBlob,
-  getDownloadURL
+  getDownloadURL,
+  deleteObject
 } from "https://www.gstatic.com/firebasejs/10.13.1/firebase-storage.js";
 import {
   getToken,
   onMessage
 } from "https://www.gstatic.com/firebasejs/10.13.1/firebase-messaging.js";
 import { t, getLang, setLang, onLangChange, getTaskLabel } from "./i18n.js";
+import {
+  isPdfFileEntry,
+  normalizeDownloadFileName,
+  createBlobPayloadFromDataUrl,
+  getCachedResolvedPayload,
+  resolveFileEntryPayload,
+  payloadToUint8Array,
+  downloadResolvedPayload,
+  withTimeout
+} from "./pdf-helpers.js?v=20261209";
+import { createHistoryController } from "./nav-history.js?v=20261209";
+import {
+  normalizeCountryKey,
+  formatCountryLabel,
+  normalizeDepartmentKey,
+  getMentorMatchTier,
+  sortMentorsForStudent,
+  pickBalancedMentorForStudent,
+  splitCsvLine,
+  inspectCsvHeader,
+  parseStudentCsvColumns,
+  parseMentorCsvColumns,
+  filterActiveMentorReports,
+  findOrphanedMentorReports
+} from "./roster-helpers.js?v=20261209";
 
 // ============================================================
 // 1. CONSTANTS & GLOBAL STATE
@@ -220,7 +247,9 @@ let adminReportsList = [];
 let adminAnnouncementsList = [];
 let activePeopleTab = "students"; // 'students' | 'mentors' | 'unassigned'
 let isPeopleRosterExpanded = false; // Default collapsed so 200+ student rows never clutter page load
+let adminCountryFilter = "all";     // 'all' or normalized country key
 let adminDepartmentFilter = "all";  // 'all' or normalized department key
+let isMenteesProgressExpanded = typeof window !== "undefined" ? window.innerWidth > 768 : true; // Collapsed by default on mobile <= 768px
 let isPendingArcReceiptExpanded = false; // Default collapsed so 1,000 non-receiving rows never clutter page load
 let pendingArcReceiptDeptFilter = "all";  // 'all' or normalized department key
 let activeImportRole = "students";  // 'students' | 'mentors' (Default: 'students')
@@ -294,79 +323,645 @@ function resolveProofContentType(file) {
 }
 
 function createSafePdfBlobUrl(dataUrl) {
-  if (!dataUrl || typeof dataUrl !== "string") return "";
-  try {
-    const commaIdx = dataUrl.indexOf(",");
-    if (commaIdx === -1) return dataUrl;
-    const header = dataUrl.slice(0, commaIdx);
-    const base64 = dataUrl.slice(commaIdx + 1);
-    const mimeMatch = header.match(/data:([^;]+)/);
-    const mime = mimeMatch ? mimeMatch[1] : "application/pdf";
-    const binary = atob(base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    const blob = new Blob([bytes], { type: mime });
-    const url = URL.createObjectURL(blob);
-    activeBlobUrls.add(url);
-    return url;
-  } catch (_) {
-    return dataUrl;
-  }
+  const payload = createBlobPayloadFromDataUrl(dataUrl, "application/pdf", {
+    blobRegistry: activeBlobUrls
+  });
+  return payload?.url || "";
+}
+
+async function resolveFilePayload(entry, fallbackMime = "application/pdf") {
+  return await resolveFileEntryPayload(entry, {
+    storage,
+    storageRefFn: storageRef,
+    getBytesFn: getBytes,
+    getBlobFn: getBlob,
+    getDownloadURLFn: getDownloadURL,
+    fallbackMime,
+    byteFetchTimeoutMs: 3000,
+    cacheMap: resolvedStorageUrlCache,
+    blobRegistry: activeBlobUrls
+  });
 }
 
 async function resolveFileObjectUrl(entry, fallbackMime = "application/pdf") {
-  if (!entry) return "";
-  if (entry.storagePath) {
-    const cached = resolvedStorageUrlCache.get(entry.storagePath);
-    if (cached) return cached;
-
-    const fileRef = storageRef(storage, entry.storagePath);
-    try {
-      const blob = await getBlob(fileRef);
-      const typedBlob =
-        blob.type || (!fallbackMime && !entry.contentType)
-          ? blob
-          : new Blob([blob], { type: entry.contentType || entry.fileType || fallbackMime });
-      const blobUrl = URL.createObjectURL(typedBlob);
-      activeBlobUrls.add(blobUrl);
-      resolvedStorageUrlCache.set(entry.storagePath, blobUrl);
-      return blobUrl;
-    } catch (blobErr) {
-      console.warn(
-        `[Storage] getBlob failed for ${entry.storagePath}, falling back to getDownloadURL:`,
-        blobErr?.code,
-        blobErr?.message
-      );
-      const downloadUrl = await getDownloadURL(fileRef);
-      resolvedStorageUrlCache.set(entry.storagePath, downloadUrl);
-      return downloadUrl;
-    }
-  }
-
-  // Read-only fallback for legacy Firestore dataUrl records
-  if (entry.dataUrl) {
-    const mimeLower = String(entry.contentType || entry.fileType || fallbackMime || "").toLowerCase();
-    if (mimeLower.includes("pdf") || String(entry.dataUrl).startsWith("data:application/pdf")) {
-      return createSafePdfBlobUrl(entry.dataUrl);
-    }
-    return entry.dataUrl;
-  }
-  return "";
+  const payload = await resolveFilePayload(entry, fallbackMime);
+  return payload?.url || "";
 }
 
 function triggerDownloadFromUrl(url, fileName) {
-  if (!url || typeof document === "undefined") return;
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = fileName || "download";
-  a.target = "_blank";
-  a.rel = "noopener";
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
+  if (!url) return;
+  void downloadResolvedPayload(
+    { blob: null, url, mime: "application/pdf" },
+    fileName,
+    { blobRegistry: activeBlobUrls, preferShare: false }
+  );
 }
+
+// ============================================================
+// IN-APP MOBILE PDF VIEWER MODAL (PDF.js + Pinch/Zoom + Save/Share)
+// ============================================================
+let pdfJsLoadPromise = null;
+const pdfViewerState = {
+  openSeq: 0,
+  renderSeq: 0,
+  pdfDoc: null,
+  numPages: 0,
+  currentPage: 1,
+  fitScale: 1,
+  zoomFactor: 1,
+  payload: null,
+  fileName: "document.pdf",
+  activeRenderTasks: [],
+  pendingGestureDownload: null
+};
+
+function ensurePdfJsLoaded() {
+  const existing = globalThis.pdfjsLib || globalThis["pdfjs-dist/build/pdf"];
+  if (existing) {
+    if (existing.GlobalWorkerOptions) {
+      existing.GlobalWorkerOptions.workerSrc = "./vendor/pdfjs/pdf.worker.min.js?v=3.11.174";
+    }
+    return Promise.resolve(existing);
+  }
+  if (pdfJsLoadPromise) return pdfJsLoadPromise;
+
+  pdfJsLoadPromise = new Promise((resolve, reject) => {
+    if (typeof document === "undefined") {
+      reject(new Error("Document unavailable"));
+      return;
+    }
+    const script = document.createElement("script");
+    script.src = "./vendor/pdfjs/pdf.min.js?v=3.11.174";
+    script.async = true;
+    script.onload = () => {
+      const lib = globalThis.pdfjsLib || globalThis["pdfjs-dist/build/pdf"];
+      if (!lib) {
+        pdfJsLoadPromise = null;
+        reject(new Error("PDF.js failed to expose pdfjsLib"));
+        return;
+      }
+      if (lib.GlobalWorkerOptions) {
+        lib.GlobalWorkerOptions.workerSrc = "./vendor/pdfjs/pdf.worker.min.js?v=3.11.174";
+      }
+      resolve(lib);
+    };
+    script.onerror = () => {
+      pdfJsLoadPromise = null;
+      reject(new Error("Failed to load PDF.js runtime"));
+    };
+    document.head.appendChild(script);
+  });
+
+  return pdfJsLoadPromise;
+}
+
+function cancelActivePdfRenderTasks() {
+  while (pdfViewerState.activeRenderTasks.length > 0) {
+    const task = pdfViewerState.activeRenderTasks.pop();
+    try {
+      task?.cancel?.();
+    } catch (_) {}
+  }
+}
+
+function updatePdfViewerToolbarUI() {
+  const prevBtn = document.getElementById("pdf-prev-page");
+  const nextBtn = document.getElementById("pdf-next-page");
+  const counterEl = document.getElementById("pdf-page-counter");
+  const pillEl = document.getElementById("pdf-viewer-page-pill");
+  const zoomLabelEl = document.getElementById("pdf-zoom-label");
+
+  const total = pdfViewerState.numPages || 0;
+  const cur = total > 0 ? Math.min(Math.max(1, pdfViewerState.currentPage), total) : 0;
+
+  if (prevBtn) prevBtn.disabled = cur <= 1;
+  if (nextBtn) nextBtn.disabled = cur >= total || total === 0;
+  if (counterEl) counterEl.textContent = total > 0 ? `${cur} / ${total}` : "—";
+  if (pillEl) {
+    pillEl.textContent =
+      total > 0 ? t("pdfPageStatus", { current: cur, total }) : t("pdfLoadingPages");
+  }
+  if (zoomLabelEl) {
+    zoomLabelEl.textContent = `${Math.round(pdfViewerState.zoomFactor * 100)}%`;
+  }
+}
+
+function showPdfViewerStatusCard(messageHtml) {
+  const pagesEl = document.getElementById("pdf-viewer-pages");
+  if (!pagesEl) return;
+  pagesEl.innerHTML = `<div class="pdf-viewer-status-card">${messageHtml}</div>`;
+}
+
+function hidePdfGestureBar() {
+  const bar = document.getElementById("pdf-save-gesture-bar");
+  if (bar) bar.style.display = "none";
+  pdfViewerState.pendingGestureDownload = null;
+}
+
+function showPdfGestureBar(payload, fileName) {
+  const bar = document.getElementById("pdf-save-gesture-bar");
+  const label = document.getElementById("pdf-save-gesture-label");
+  if (!bar) return;
+  pdfViewerState.pendingGestureDownload = { payload, fileName };
+  if (label) {
+    label.textContent = t("pdfTapToSavePrompt", { name: fileName });
+  }
+  bar.style.display = "flex";
+}
+
+function closeDownloadReadyModalDom() {
+  const modal = document.getElementById("pdf-download-ready-modal");
+  if (modal) modal.style.display = "none";
+  pdfViewerState.pendingGestureDownload = null;
+}
+
+function openDownloadReadyModal(payload, fileName) {
+  const modal = document.getElementById("pdf-download-ready-modal");
+  const msgEl = document.getElementById("pdf-download-ready-message");
+  if (!modal) return;
+  pdfViewerState.pendingGestureDownload = { payload, fileName };
+  if (msgEl) {
+    msgEl.textContent = t("pdfTapToSavePrompt", { name: fileName });
+  }
+  modal.style.display = "flex";
+  if (typeof navHistory !== "undefined") {
+    navHistory.pushModal("pdf-download-ready");
+  }
+}
+
+function closePdfViewerModalDom() {
+  pdfViewerState.openSeq += 1;
+  pdfViewerState.renderSeq += 1;
+  cancelActivePdfRenderTasks();
+  hidePdfGestureBar();
+  if (pdfViewerState.pdfDoc && typeof pdfViewerState.pdfDoc.destroy === "function") {
+    try {
+      void pdfViewerState.pdfDoc.destroy();
+    } catch (_) {}
+  }
+  pdfViewerState.pdfDoc = null;
+  pdfViewerState.numPages = 0;
+  pdfViewerState.currentPage = 1;
+  pdfViewerState.zoomFactor = 1;
+  pdfViewerState.payload = null;
+
+  const modal = document.getElementById("pdf-viewer-modal");
+  const pagesEl = document.getElementById("pdf-viewer-pages");
+  if (pagesEl) pagesEl.innerHTML = "";
+  if (modal) modal.style.display = "none";
+}
+
+function closePdfViewerModal() {
+  if (
+    typeof navHistory !== "undefined" &&
+    navHistory.getState().modals?.some((m) => m.type === "pdf-viewer")
+  ) {
+    navHistory.dismissModal("pdf-viewer");
+    return;
+  }
+  closePdfViewerModalDom();
+}
+
+async function renderPdfViewerPages({ preserveScrollPage = false } = {}) {
+  const pdfDoc = pdfViewerState.pdfDoc;
+  const viewportEl = document.getElementById("pdf-viewer-viewport");
+  const pagesEl = document.getElementById("pdf-viewer-pages");
+  if (!pdfDoc || !viewportEl || !pagesEl) return;
+
+  const renderSeq = ++pdfViewerState.renderSeq;
+  cancelActivePdfRenderTasks();
+
+  const targetPageToKeep = preserveScrollPage ? pdfViewerState.currentPage : 1;
+  const firstPage = await pdfDoc.getPage(1);
+  if (renderSeq !== pdfViewerState.renderSeq) return;
+
+  const baseVp = firstPage.getViewport({ scale: 1 });
+  const containerWidth =
+    viewportEl.clientWidth || (typeof window !== "undefined" ? window.innerWidth - 32 : 328);
+  const availableWidth = Math.max(240, containerWidth - 24);
+  pdfViewerState.fitScale = availableWidth / baseVp.width;
+  const cssScale = Math.max(0.25, pdfViewerState.fitScale * pdfViewerState.zoomFactor);
+  const dpr = Math.min(typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1, 2.5);
+
+  pagesEl.innerHTML = "";
+  const cards = [];
+
+  for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
+    const page = pageNum === 1 ? firstPage : await pdfDoc.getPage(pageNum);
+    if (renderSeq !== pdfViewerState.renderSeq) return;
+
+    const cssViewport = page.getViewport({ scale: cssScale });
+    const renderViewport = page.getViewport({ scale: cssScale * dpr });
+
+    const card = document.createElement("div");
+    card.className = "pdf-page-card";
+    card.setAttribute("data-pdf-page", String(pageNum));
+    card.style.width = `${Math.floor(cssViewport.width)}px`;
+    card.style.height = `${Math.floor(cssViewport.height)}px`;
+
+    const canvas = document.createElement("canvas");
+    canvas.className = "pdf-page-canvas";
+    canvas.width = Math.max(1, Math.floor(renderViewport.width));
+    canvas.height = Math.max(1, Math.floor(renderViewport.height));
+    canvas.style.width = `${Math.floor(cssViewport.width)}px`;
+    canvas.style.height = `${Math.floor(cssViewport.height)}px`;
+
+    const badge = document.createElement("span");
+    badge.className = "pdf-page-badge";
+    badge.textContent = `${pageNum} / ${pdfDoc.numPages}`;
+
+    card.appendChild(canvas);
+    card.appendChild(badge);
+    pagesEl.appendChild(card);
+    cards.push({ pageNum, page, canvas, renderViewport, card });
+  }
+
+  if (preserveScrollPage && targetPageToKeep > 1) {
+    const targetCard = pagesEl.querySelector(`[data-pdf-page="${targetPageToKeep}"]`);
+    targetCard?.scrollIntoView({ behavior: "auto", block: "start" });
+  } else {
+    viewportEl.scrollTop = 0;
+  }
+
+  updatePdfViewerToolbarUI();
+
+  for (const item of cards) {
+    if (renderSeq !== pdfViewerState.renderSeq) return;
+    const ctx = item.canvas.getContext("2d", { alpha: false });
+    if (!ctx) continue;
+    const renderTask = item.page.render({
+      canvasContext: ctx,
+      viewport: item.renderViewport
+    });
+    pdfViewerState.activeRenderTasks.push(renderTask);
+    try {
+      await renderTask.promise;
+    } catch (renderErr) {
+      if (renderErr?.name !== "RenderingCancelledException") {
+        console.warn(`[PDF.js] Page ${item.pageNum} render warning:`, renderErr?.message || renderErr);
+      }
+    }
+  }
+}
+
+function renderPdfErrorFallback(payload, fileName, errorCode = "") {
+  const toolbarEl = document.getElementById("pdf-viewer-toolbar");
+  const pillEl = document.getElementById("pdf-viewer-page-pill");
+  const pagesEl = document.getElementById("pdf-viewer-pages");
+  if (toolbarEl) toolbarEl.style.display = "none";
+  if (pillEl) pillEl.textContent = fileName;
+
+  let browserUrl = payload?.downloadUrl || payload?.url || "";
+  if (payload?.blob && (!payload.url || !payload.url.startsWith("blob:")) && typeof URL !== "undefined") {
+    const blobUrl = URL.createObjectURL(payload.blob);
+    payload.url = blobUrl;
+    activeBlobUrls.add(blobUrl);
+    browserUrl = blobUrl;
+  } else if (payload?.url) {
+    browserUrl = payload.url;
+  }
+
+  if (!browserUrl) {
+    showPdfViewerStatusCard(escapeHtml(t("pdfRenderErrorFallback", { code: errorCode || "no-url" })));
+    return;
+  }
+
+  const noticeText = errorCode && errorCode !== "direct-url"
+    ? t("pdfRenderErrorFallback", { code: errorCode })
+    : t("pdfFallbackNotice");
+
+  if (pagesEl) {
+    pagesEl.innerHTML = `
+      <div class="pdf-fallback-frame-wrap">
+        <div style="padding: 12px 14px; border-radius: 10px; background: #1e293b; color: #e2e8f0; font-size: 12.5px; line-height: 1.5;">
+          <div>${escapeHtml(noticeText)}</div>
+          <div style="display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px;">
+            <a href="${escapeHtml(browserUrl)}" target="_blank" rel="noopener" class="btn-primary-action" style="text-decoration: none;">${escapeHtml(
+              t("pdfOpenBrowserViewerBtn")
+            )}</a>
+            <a href="${escapeHtml(browserUrl)}" download="${escapeHtml(fileName)}" target="_blank" rel="noopener" id="btn-pdf-fallback-download" class="btn-secondary-action" style="text-decoration: none;">${escapeHtml(
+              t("btnDownloadShort")
+            )}</a>
+          </div>
+        </div>
+        <iframe src="${escapeHtml(browserUrl)}" class="pdf-fallback-object" title="${escapeHtml(fileName)}"></iframe>
+      </div>
+    `;
+  }
+
+  if (payload?.blob) {
+    document.getElementById("btn-pdf-fallback-download")?.addEventListener("click", (e) => {
+      e.preventDefault();
+      void downloadResolvedPayload(payload, fileName, { blobRegistry: activeBlobUrls });
+    });
+  }
+}
+
+async function loadPdfDocWithTimeoutAndWorkerFallback(pdfjsLib, bytes, timeoutMs = 8000) {
+  const baseOptions = {
+    data: bytes.slice(),
+    cMapUrl: "./vendor/pdfjs/cmaps/",
+    cMapPacked: true,
+    standardFontDataUrl: "./vendor/pdfjs/standard_fonts/",
+    isEvalSupported: false
+  };
+
+  try {
+    const workerTask = pdfjsLib.getDocument(baseOptions);
+    return await withTimeout(workerTask.promise, timeoutMs, "PDF_WORKER_TIMEOUT");
+  } catch (workerErr) {
+    console.warn("[PDF.js] Worker load failed/timed out, retrying with disableWorker=true:", workerErr?.message || workerErr);
+    const fallbackTask = pdfjsLib.getDocument({
+      ...baseOptions,
+      data: bytes.slice(),
+      disableWorker: true
+    });
+    return await withTimeout(fallbackTask.promise, timeoutMs, "PDF_MAIN_THREAD_TIMEOUT");
+  }
+}
+
+async function openPdfViewerModal({
+  fileEntry,
+  fileName = "document.pdf",
+  title = "",
+  historyMode = "push"
+} = {}) {
+  const modal = document.getElementById("pdf-viewer-modal");
+  const titleEl = document.getElementById("pdf-viewer-title");
+  const downloadBtn = document.getElementById("pdf-viewer-download-btn");
+  const toolbarEl = document.getElementById("pdf-viewer-toolbar");
+  if (!modal) return;
+
+  const openSeq = ++pdfViewerState.openSeq;
+  pdfViewerState.renderSeq += 1;
+  cancelActivePdfRenderTasks();
+  hidePdfGestureBar();
+
+  const safeName = normalizeDownloadFileName(
+    fileName || fileEntry?.fileName || fileEntry?.name || "document.pdf",
+    "document.pdf",
+    "application/pdf"
+  );
+  pdfViewerState.fileName = safeName;
+  pdfViewerState.pdfDoc = null;
+  pdfViewerState.numPages = 0;
+  pdfViewerState.currentPage = 1;
+  pdfViewerState.zoomFactor = 1;
+  pdfViewerState.payload = null;
+
+  if (titleEl) titleEl.textContent = title || safeName;
+  if (downloadBtn) downloadBtn.disabled = true;
+  if (toolbarEl) toolbarEl.style.display = "flex";
+  updatePdfViewerToolbarUI();
+  showPdfViewerStatusCard(escapeHtml(t("pdfLoadingPages")));
+
+  modal.style.display = "flex";
+  if (historyMode === "push" && typeof navHistory !== "undefined") {
+    navHistory.pushModal("pdf-viewer", { fileEntry, fileName: safeName, title });
+  }
+
+  let resolvedPayload = null;
+  try {
+    resolvedPayload = await withTimeout(
+      resolveFilePayload(fileEntry, "application/pdf"),
+      7500,
+      "STORAGE_FETCH_TIMEOUT"
+    );
+    if (openSeq !== pdfViewerState.openSeq) return;
+    if (!resolvedPayload || (!resolvedPayload.blob && !resolvedPayload.url)) {
+      const pillEl = document.getElementById("pdf-viewer-page-pill");
+      if (pillEl) pillEl.textContent = safeName;
+      showPdfViewerStatusCard(escapeHtml(t("noStoragePdfToView")));
+      return;
+    }
+
+    pdfViewerState.payload = resolvedPayload;
+    if (downloadBtn) downloadBtn.disabled = false;
+
+    const bytes = await withTimeout(
+      payloadToUint8Array(resolvedPayload),
+      3000,
+      "BYTES_READ_TIMEOUT"
+    );
+    if (openSeq !== pdfViewerState.openSeq) return;
+
+    if (!bytes || bytes.length === 0) {
+      // Storage CORS blocked byte download; render direct HTTPS downloadURL in iframe + direct browser/download links
+      renderPdfErrorFallback(resolvedPayload, safeName, "direct-url");
+      return;
+    }
+
+    const pdfjsLib = await withTimeout(ensurePdfJsLoaded(), 8000, "PDFJS_SCRIPT_TIMEOUT");
+    if (openSeq !== pdfViewerState.openSeq) return;
+
+    const pdfDoc = await loadPdfDocWithTimeoutAndWorkerFallback(pdfjsLib, bytes, 8000);
+    if (openSeq !== pdfViewerState.openSeq) {
+      try { void pdfDoc.destroy(); } catch (_) {}
+      return;
+    }
+
+    pdfViewerState.pdfDoc = pdfDoc;
+    pdfViewerState.numPages = pdfDoc.numPages || 1;
+    pdfViewerState.currentPage = 1;
+    await renderPdfViewerPages();
+  } catch (err) {
+    if (openSeq !== pdfViewerState.openSeq) return;
+    const errCode = err?.code || err?.message || "unknown";
+    console.warn("[PDF Viewer] Switching to fallback viewer:", errCode, err);
+    if (!resolvedPayload && fileEntry?.storagePath) {
+      try {
+        const directUrl = await getDownloadURL(storageRef(storage, fileEntry.storagePath));
+        if (directUrl) {
+          resolvedPayload = { blob: null, bytes: null, url: directUrl, downloadUrl: directUrl, mime: "application/pdf", isCrossOrigin: true };
+          pdfViewerState.payload = resolvedPayload;
+          if (downloadBtn) downloadBtn.disabled = false;
+        }
+      } catch (_) {}
+    }
+    if (resolvedPayload && (resolvedPayload.blob || resolvedPayload.url)) {
+      renderPdfErrorFallback(resolvedPayload, safeName, errCode);
+    } else {
+      const pillEl = document.getElementById("pdf-viewer-page-pill");
+      if (pillEl) pillEl.textContent = safeName;
+      if (toolbarEl) toolbarEl.style.display = "none";
+      showPdfViewerStatusCard(
+        escapeHtml(t("filePreviewLoadFailed", { code: errCode }))
+      );
+      showToast(
+        t("syncErrorTitle"),
+        t("filePreviewLoadFailed", { code: errCode }),
+        "error"
+      );
+    }
+  }
+}
+
+async function downloadFileEntry(fileEntry, rawFileName = "document.pdf") {
+  const safeName = normalizeDownloadFileName(
+    rawFileName || fileEntry?.fileName || fileEntry?.name || "document.pdf",
+    "document.pdf",
+    "application/pdf"
+  );
+  try {
+    // Check synchronous cache or synchronous Base64 dataUrl BEFORE awaiting so iOS user gesture stays alive!
+    let payload = getCachedResolvedPayload(fileEntry, resolvedStorageUrlCache);
+    if (!payload && !fileEntry?.storagePath && fileEntry?.dataUrl) {
+      payload = createBlobPayloadFromDataUrl(fileEntry.dataUrl, "application/pdf", {
+        blobRegistry: activeBlobUrls
+      });
+    }
+    if (!payload) {
+      payload = await resolveFilePayload(fileEntry, "application/pdf");
+    }
+    if (!payload || (!payload.blob && !payload.url)) {
+      showToast(t("syncErrorTitle"), t("noStoragePdfToView"), "error");
+      return;
+    }
+
+    const res = await downloadResolvedPayload(payload, safeName, {
+      blobRegistry: activeBlobUrls
+    });
+
+    if (res.method === "needs-gesture") {
+      const viewerModal = document.getElementById("pdf-viewer-modal");
+      if (viewerModal && viewerModal.style.display === "flex") {
+        showPdfGestureBar(res.payload, res.fileName);
+      } else {
+        openDownloadReadyModal(res.payload, res.fileName);
+      }
+      return;
+    }
+
+    if (res.method === "blob-anchor" || res.method === "external-anchor") {
+      showToast(t("pdfDownloadStartedTitle"), t("pdfDownloadStartedMsg", { name: safeName }), "info");
+    }
+  } catch (err) {
+    console.error("[Storage] PDF download failed:", err?.code, err?.message, err);
+    showToast(
+      t("syncErrorTitle"),
+      t("filePreviewLoadFailed", { code: err?.code || err?.message || "unknown" }),
+      "error"
+    );
+  }
+}
+
+// Wire PDF Viewer Modal & Download Ready Modal controls
+["pdf-viewer-back-btn", "pdf-viewer-close-btn"].forEach((id) => {
+  document.getElementById(id)?.addEventListener("click", () => {
+    closePdfViewerModal();
+  });
+});
+
+document.getElementById("pdf-viewer-download-btn")?.addEventListener("click", () => {
+  if (!pdfViewerState.payload) return;
+  const safeName = pdfViewerState.fileName || "document.pdf";
+  void downloadResolvedPayload(pdfViewerState.payload, safeName, {
+    blobRegistry: activeBlobUrls
+  }).then((res) => {
+    if (res?.method === "needs-gesture") {
+      showPdfGestureBar(res.payload, res.fileName);
+    } else if (res?.method === "blob-anchor" || res?.method === "external-anchor") {
+      showToast(t("pdfDownloadStartedTitle"), t("pdfDownloadStartedMsg", { name: safeName }), "info");
+    }
+  });
+});
+
+document.getElementById("pdf-prev-page")?.addEventListener("click", () => {
+  if (pdfViewerState.currentPage <= 1) return;
+  pdfViewerState.currentPage -= 1;
+  const card = document.querySelector(`#pdf-viewer-pages [data-pdf-page="${pdfViewerState.currentPage}"]`);
+  card?.scrollIntoView({ behavior: "smooth", block: "start" });
+  updatePdfViewerToolbarUI();
+});
+
+document.getElementById("pdf-next-page")?.addEventListener("click", () => {
+  if (pdfViewerState.currentPage >= pdfViewerState.numPages) return;
+  pdfViewerState.currentPage += 1;
+  const card = document.querySelector(`#pdf-viewer-pages [data-pdf-page="${pdfViewerState.currentPage}"]`);
+  card?.scrollIntoView({ behavior: "smooth", block: "start" });
+  updatePdfViewerToolbarUI();
+});
+
+document.getElementById("pdf-zoom-in")?.addEventListener("click", () => {
+  if (!pdfViewerState.pdfDoc) return;
+  pdfViewerState.zoomFactor = Math.min(2.5, Number((pdfViewerState.zoomFactor + 0.25).toFixed(2)));
+  void renderPdfViewerPages({ preserveScrollPage: true });
+});
+
+document.getElementById("pdf-zoom-out")?.addEventListener("click", () => {
+  if (!pdfViewerState.pdfDoc) return;
+  pdfViewerState.zoomFactor = Math.max(0.5, Number((pdfViewerState.zoomFactor - 0.25).toFixed(2)));
+  void renderPdfViewerPages({ preserveScrollPage: true });
+});
+
+document.getElementById("pdf-zoom-fit")?.addEventListener("click", () => {
+  if (!pdfViewerState.pdfDoc) return;
+  pdfViewerState.zoomFactor = 1;
+  void renderPdfViewerPages({ preserveScrollPage: true });
+});
+
+document.getElementById("pdf-viewer-viewport")?.addEventListener("scroll", () => {
+  const viewportEl = document.getElementById("pdf-viewer-viewport");
+  const pagesEl = document.getElementById("pdf-viewer-pages");
+  if (!viewportEl || !pagesEl || pdfViewerState.numPages <= 0) return;
+
+  const midLine = viewportEl.scrollTop + viewportEl.clientHeight * 0.35;
+  let visiblePage = pdfViewerState.currentPage;
+  const cards = pagesEl.querySelectorAll("[data-pdf-page]");
+  for (const card of cards) {
+    const top = card.offsetTop;
+    const bottom = top + card.offsetHeight;
+    if (midLine >= top && midLine <= bottom) {
+      visiblePage = Number(card.getAttribute("data-pdf-page")) || visiblePage;
+      break;
+    }
+  }
+  if (visiblePage !== pdfViewerState.currentPage) {
+    pdfViewerState.currentPage = visiblePage;
+    updatePdfViewerToolbarUI();
+  }
+});
+
+document.getElementById("pdf-save-gesture-trigger-btn")?.addEventListener("click", () => {
+  const pending = pdfViewerState.pendingGestureDownload;
+  if (!pending) return;
+  hidePdfGestureBar();
+  void downloadResolvedPayload(pending.payload, pending.fileName, {
+    blobRegistry: activeBlobUrls
+  });
+});
+
+document.getElementById("pdf-save-gesture-dismiss-btn")?.addEventListener("click", hidePdfGestureBar);
+
+document.getElementById("btn-pdf-download-ready-trigger")?.addEventListener("click", () => {
+  const pending = pdfViewerState.pendingGestureDownload;
+  if (!pending) return;
+  void downloadResolvedPayload(pending.payload, pending.fileName, {
+    blobRegistry: activeBlobUrls
+  }).then(() => {
+    if (
+      typeof navHistory !== "undefined" &&
+      navHistory.getState().modals?.some((m) => m.type === "pdf-download-ready")
+    ) {
+      navHistory.dismissModal("pdf-download-ready");
+    } else {
+      closeDownloadReadyModalDom();
+    }
+  });
+});
+
+["pdf-download-ready-close", "pdf-download-ready-cancel"].forEach((id) => {
+  document.getElementById(id)?.addEventListener("click", () => {
+    if (
+      typeof navHistory !== "undefined" &&
+      navHistory.getState().modals?.some((m) => m.type === "pdf-download-ready")
+    ) {
+      navHistory.dismissModal("pdf-download-ready");
+    } else {
+      closeDownloadReadyModalDom();
+    }
+  });
+});
 
 function cleanMentorRefValue(val) {
   const s = String(val || "").trim();
@@ -1526,7 +2121,244 @@ onLangChange(() => {
   }
 });
 
-function openMobileNavDrawer() {
+const ROLE_SECTION_SCROLL_TARGETS = {
+  student: {
+    overview: "checklist-card",
+    checklist: "checklist"
+  },
+  mentor: {
+    overview: "mentor-dashboard-card",
+    mentees: "mentee-list"
+  },
+  admin: {
+    overview: "stat-grid",
+    people: "admin-people-card",
+    "arc-followup": "admin-arc-followup-box",
+    reports: "admin-reports-box",
+    settings: "admin-settings-box"
+  }
+};
+
+function syncActiveSectionTabHighlight(sectionKey) {
+  const key = sectionKey || "overview";
+  if (navCenterTabs) {
+    navCenterTabs.querySelectorAll("[data-section-key]").forEach((btn) => {
+      const btnKey = btn.getAttribute("data-section-key");
+      if (btnKey === "settings") {
+        btn.classList.toggle("active", Boolean(isAdminSettingsOpen && key === "settings"));
+      } else {
+        btn.classList.toggle("active", btnKey === key);
+      }
+    });
+  }
+  const mobileLinksEl = document.getElementById("mobile-nav-links");
+  if (mobileLinksEl) {
+    mobileLinksEl.querySelectorAll("[data-section-key]").forEach((btn) => {
+      btn.classList.toggle("active", btn.getAttribute("data-section-key") === key);
+    });
+  }
+}
+
+function scrollToPortalSection(sectionKey) {
+  const roleMap = ROLE_SECTION_SCROLL_TARGETS[currentRole] || {};
+  const targetId = roleMap[sectionKey];
+  if (!targetId) return;
+  const targetEl = document.getElementById(targetId);
+  if (targetEl) {
+    targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+}
+
+function navigateToPortalSection(sectionKey, { scroll = true, historyMode = "push" } = {}) {
+  const targetKey = sectionKey || "overview";
+  if (currentRole === "admin") {
+    if (targetKey === "settings") {
+      if (
+        historyMode === "push" &&
+        isAdminSettingsOpen &&
+        navHistory.getState().section === "settings"
+      ) {
+        navHistory.dismissSection("settings");
+        return;
+      }
+      isAdminSettingsOpen = true;
+      syncAdminSettingsVisibility(false);
+    } else if (isAdminSettingsOpen) {
+      isAdminSettingsOpen = false;
+      syncAdminSettingsVisibility(false);
+    }
+  }
+
+  if (historyMode === "push") {
+    navHistory.pushSection(targetKey, {
+      reportMonth: targetKey === "reports" ? adminSelectedReportMonth || null : null
+    });
+  } else if (historyMode === "replace") {
+    navHistory.replace((state) => ({
+      ...state,
+      section: targetKey,
+      reportMonth: targetKey === "reports" ? adminSelectedReportMonth || null : null
+    }));
+  }
+
+  syncActiveSectionTabHighlight(targetKey);
+  if (scroll) {
+    scrollToPortalSection(targetKey);
+  }
+}
+
+function applyHistoryState(next, prev, { source = "popstate" } = {}) {
+  if (!next) return;
+
+  // Priority 1: Reconcile open modals against next.modals stack
+  const openModalTypes = new Set((next.modals || []).map((m) => m.type));
+  const modalClosers = {
+    "pdf-viewer": () => closePdfViewerModalDom(),
+    "pdf-download-ready": () => closeDownloadReadyModalDom(),
+    "report-detail": () => closeReportDetailModal({ syncHistory: false }),
+    "monthly-report": () => closeMentorReportModal({ syncHistory: false }),
+    "doc-modal": () => closeDocModal({ syncHistory: false }),
+    "change-password": () => closeChangePasswordModal(false, { syncHistory: false }),
+    "forgot-password": () => closeForgotPasswordModal({ syncHistory: false }),
+    "add-person": () => closeAddPersonModal({ syncHistory: false }),
+    "csv-feedback": () => closeCsvImportFeedbackModal({ syncHistory: false }),
+    "arc-warning-confirm": () => closeArcWarningConfirmModal({ syncHistory: false }),
+    "arc-guide": () => closeArcGuideModal({ syncHistory: false })
+  };
+
+  Object.entries(modalClosers).forEach(([modalType, closeFn]) => {
+    if (!openModalTypes.has(modalType)) {
+      closeFn();
+    }
+  });
+
+  // Support Forward navigation re-opening a modal cleanly if closed in DOM
+  if (source === "popstate" && Array.isArray(next.modals) && next.modals.length > 0) {
+    for (const entry of next.modals) {
+      if (entry.type === "report-detail" && entry.meta?.mentorId && entry.meta?.monthKey) {
+        const m = document.getElementById("report-detail-modal");
+        if (m && m.style.display !== "flex") {
+          void openMentorMonthSubmissionModal(entry.meta.mentorId, entry.meta.monthKey, {
+            historyMode: "none"
+          });
+        }
+      } else if (entry.type === "pdf-viewer" && entry.meta?.fileEntry) {
+        const m = document.getElementById("pdf-viewer-modal");
+        if (m && m.style.display !== "flex") {
+          void openPdfViewerModal({
+            ...entry.meta,
+            historyMode: "none"
+          });
+        }
+      } else if (entry.type === "doc-modal" && entry.meta) {
+        const m = document.getElementById("doc-modal");
+        if (m && m.style.display !== "flex") {
+          void openDocumentModal({ ...entry.meta, historyMode: "none" });
+        }
+      } else if (entry.type === "monthly-report") {
+        const m = document.getElementById("monthly-report-modal");
+        if (m && m.style.display !== "flex") {
+          void openMentorReportModal({ historyMode: "none" });
+        }
+      } else if (entry.type === "change-password") {
+        const m = document.getElementById("change-password-modal");
+        if (m && m.style.display !== "flex") {
+          openChangePasswordModal({ forced: false, historyMode: "none" });
+        }
+      } else if (entry.type === "arc-guide") {
+        const m = document.getElementById("arc-guide-modal");
+        if (m && m.style.display !== "flex") {
+          openArcGuideModal({ historyMode: "none" });
+        }
+      } else if (entry.type === "forgot-password") {
+        const m = document.getElementById("forgot-password-modal");
+        if (m && m.style.display !== "flex") {
+          openForgotPasswordModal({ historyMode: "none" });
+        }
+      } else if (entry.type === "add-person") {
+        const m = document.getElementById("add-person-modal");
+        if (m && m.style.display !== "flex") m.style.display = "flex";
+      }
+    }
+  }
+
+  // Priority 2: Reconcile Messenger drawer & mobile active thread view
+  const chatModal = document.getElementById("chat-modal");
+  const drawerCard = document.getElementById("messenger-drawer");
+  if (!next.chatOpen) {
+    if (chatModal && chatModal.style.display === "flex") {
+      closeMessengerDrawerDom();
+    }
+  } else if (next.chatOpen && !next.chatThreadOpen) {
+    if (chatModal && chatModal.style.display !== "flex") {
+      void openMessengerDrawer(null, null, "", { historyMode: "none" });
+    } else {
+      if (drawerCard) drawerCard.classList.remove("mobile-thread-open");
+      void renderMessengerThreadsList();
+    }
+  } else if (next.chatOpen && next.chatThreadOpen && next.chatRecipientId) {
+    const isModalClosed = !chatModal || chatModal.style.display !== "flex";
+    const isThreadClosed = !drawerCard || !drawerCard.classList.contains("mobile-thread-open");
+    if (isModalClosed || isThreadClosed || activeChatRecipientId !== next.chatRecipientId) {
+      void openMessengerDrawer(
+        next.chatRecipientId,
+        next.chatRecipientName || next.chatRecipientId,
+        next.chatRoleLabel || "",
+        { historyMode: "none" }
+      );
+    }
+  }
+
+  // Mobile slide-over navigation drawer
+  if (next.drawerOpen) {
+    openMobileNavDrawerDom();
+  } else {
+    closeMobileNavDrawerDom();
+  }
+
+  // Priority 3: Reconcile dashboard section & admin report month drilldown
+  if (currentRole === "admin") {
+    const shouldShowSettings = next.section === "settings";
+    if (isAdminSettingsOpen !== shouldShowSettings) {
+      isAdminSettingsOpen = shouldShowSettings;
+      syncAdminSettingsVisibility(false);
+    }
+    const targetMonth = next.section === "reports" ? next.reportMonth || null : null;
+    if ((adminSelectedReportMonth || null) !== targetMonth) {
+      adminSelectedReportMonth = targetMonth;
+      renderAdminMonthlyReports();
+    }
+  }
+
+  syncActiveSectionTabHighlight(next.section);
+
+  if (
+    source === "popstate" &&
+    (!next.modals || next.modals.length === 0) &&
+    !next.chatOpen &&
+    !next.drawerOpen &&
+    (prev?.section !== next.section || (prev?.reportMonth || null) !== (next.reportMonth || null))
+  ) {
+    scrollToPortalSection(next.section);
+  }
+}
+
+const navHistory = createHistoryController({
+  onRestoreState: applyHistoryState,
+  isNavigationBlocked: () => Boolean(isPasswordChangeForced),
+  onBlockedPopState: () => {
+    const modal = document.getElementById("change-password-modal");
+    if (modal) modal.style.display = "flex";
+  }
+});
+
+if (typeof window !== "undefined") {
+  window.addEventListener("popstate", (event) => {
+    navHistory.handlePopState(event.state);
+  });
+}
+
+function openMobileNavDrawerDom() {
   const drawer = document.getElementById("mobile-nav-drawer");
   const backdrop = document.getElementById("mobile-nav-backdrop");
   const toggleBtn = document.getElementById("mobile-nav-toggle-btn");
@@ -1535,13 +2367,26 @@ function openMobileNavDrawer() {
   if (toggleBtn) toggleBtn.setAttribute("aria-expanded", "true");
 }
 
-function closeMobileNavDrawer() {
+function closeMobileNavDrawerDom() {
   const drawer = document.getElementById("mobile-nav-drawer");
   const backdrop = document.getElementById("mobile-nav-backdrop");
   const toggleBtn = document.getElementById("mobile-nav-toggle-btn");
   if (backdrop) backdrop.style.display = "none";
   if (drawer) drawer.style.display = "none";
   if (toggleBtn) toggleBtn.setAttribute("aria-expanded", "false");
+}
+
+function openMobileNavDrawer() {
+  openMobileNavDrawerDom();
+  navHistory.push({ drawerOpen: true });
+}
+
+function closeMobileNavDrawer() {
+  if (navHistory.getState().drawerOpen) {
+    navHistory.dismissDrawer();
+  } else {
+    closeMobileNavDrawerDom();
+  }
 }
 
 document.getElementById("mobile-nav-toggle-btn")?.addEventListener("click", () => {
@@ -1565,7 +2410,7 @@ function renderTopbarForRole(role) {
     navCenterTabs.style.display = "none";
     navAuthControls.style.display = "none";
     if (floatingFab) floatingFab.style.display = "none";
-    closeMobileNavDrawer();
+    closeMobileNavDrawerDom();
     if (navPortalTag) navPortalTag.textContent = t("heroBadge");
     return;
   }
@@ -1593,16 +2438,16 @@ function renderTopbarForRole(role) {
     if (navPortalTag) navPortalTag.textContent = tagText;
     if (mobileRoleTagEl) mobileRoleTagEl.textContent = tagText;
     navCenterTabs.innerHTML = `
-      <button type="button" class="nav-tab-btn active" data-scroll-target="checklist-card">${iconHome}<span>${escapeHtml(t("navOverview"))}</span></button>
-      <button type="button" class="nav-tab-btn" data-scroll-target="checklist">${iconCheck}<span>${escapeHtml(t("navChecklist"))}</span></button>
+      <button type="button" class="nav-tab-btn active" data-section-key="overview" data-scroll-target="checklist-card">${iconHome}<span>${escapeHtml(t("navOverview"))}</span></button>
+      <button type="button" class="nav-tab-btn" data-section-key="checklist" data-scroll-target="checklist">${iconCheck}<span>${escapeHtml(t("navChecklist"))}</span></button>
       <button type="button" class="nav-tab-btn" id="nav-student-chat-btn">${iconMsg}<span>${escapeHtml(t("navMessages"))}</span></button>
     `;
     document.getElementById("nav-student-chat-btn")?.addEventListener("click", () => {
       openMessengerDrawer();
     });
     mobileItems = [
-      { label: t("navOverview"), icon: iconHome, scrollTarget: "checklist-card", active: true },
-      { label: t("navChecklist"), icon: iconCheck, scrollTarget: "checklist" },
+      { label: t("navOverview"), icon: iconHome, sectionKey: "overview", scrollTarget: "checklist-card", active: true },
+      { label: t("navChecklist"), icon: iconCheck, sectionKey: "checklist", scrollTarget: "checklist" },
       { label: t("navMessages"), icon: iconMsg, action: () => openMessengerDrawer() }
     ];
   } else if (role === "mentor") {
@@ -1610,8 +2455,8 @@ function renderTopbarForRole(role) {
     if (navPortalTag) navPortalTag.textContent = tagText;
     if (mobileRoleTagEl) mobileRoleTagEl.textContent = tagText;
     navCenterTabs.innerHTML = `
-      <button type="button" class="nav-tab-btn active" data-scroll-target="mentor-dashboard-card">${iconHome}<span>${escapeHtml(t("navOverview"))}</span></button>
-      <button type="button" class="nav-tab-btn" data-scroll-target="mentee-list">${iconUsers}<span>${escapeHtml(t("navMentees"))}</span></button>
+      <button type="button" class="nav-tab-btn active" data-section-key="overview" data-scroll-target="mentor-dashboard-card">${iconHome}<span>${escapeHtml(t("navOverview"))}</span></button>
+      <button type="button" class="nav-tab-btn" data-section-key="mentees" data-scroll-target="mentee-list">${iconUsers}<span>${escapeHtml(t("navMentees"))}</span></button>
       <button type="button" class="nav-tab-btn" id="nav-mentor-msg-btn">${iconMsg}<span>${escapeHtml(t("navMessages"))}</span></button>
       ${FILES_ENABLED ? `<button type="button" class="nav-tab-btn" id="nav-mentor-report-btn">${iconDoc}<span>${escapeHtml(t("navReports"))}</span></button>` : ""}
     `;
@@ -1619,14 +2464,14 @@ function renderTopbarForRole(role) {
       openMessengerDrawer();
     });
     document.getElementById("nav-mentor-report-btn")?.addEventListener("click", () => {
-      document.getElementById("mentor-open-report-btn")?.click();
+      openMentorReportModal();
     });
     mobileItems = [
-      { label: t("navOverview"), icon: iconHome, scrollTarget: "mentor-dashboard-card", active: true },
-      { label: t("navMentees"), icon: iconUsers, scrollTarget: "mentee-list" },
+      { label: t("navOverview"), icon: iconHome, sectionKey: "overview", scrollTarget: "mentor-dashboard-card", active: true },
+      { label: t("navMentees"), icon: iconUsers, sectionKey: "mentees", scrollTarget: "mentee-list" },
       { label: t("navMessages"), icon: iconMsg, action: () => openMessengerDrawer() },
       ...(FILES_ENABLED
-        ? [{ label: t("navReports"), icon: iconDoc, action: () => document.getElementById("mentor-open-report-btn")?.click() }]
+        ? [{ label: t("navReports"), icon: iconDoc, action: () => openMentorReportModal() }]
         : [])
     ];
   } else if (role === "admin") {
@@ -1634,45 +2479,31 @@ function renderTopbarForRole(role) {
     if (navPortalTag) navPortalTag.textContent = tagText;
     if (mobileRoleTagEl) mobileRoleTagEl.textContent = tagText;
     navCenterTabs.innerHTML = `
-      <button type="button" class="nav-tab-btn active" data-scroll-target="stat-grid">${iconHome}<span>${escapeHtml(t("navOverview"))}</span></button>
-      <button type="button" class="nav-tab-btn" data-scroll-target="admin-people-card">${iconUsers}<span>${escapeHtml(t("navPeople"))}</span></button>
-      <button type="button" class="nav-tab-btn" data-scroll-target="admin-arc-followup-box">${iconDoc}<span>${escapeHtml(t("adminPendingArcReceiptTitle"))}</span></button>
-      ${FILES_ENABLED ? `<button type="button" class="nav-tab-btn" data-scroll-target="admin-reports-box">${iconDoc}<span>${escapeHtml(t("navReports"))}</span></button>` : ""}
-      <button type="button" class="nav-tab-btn" data-toggle-settings="true" data-scroll-target="admin-settings-box">${iconGear}<span>${escapeHtml(t("navSettings"))}</span></button>
+      <button type="button" class="nav-tab-btn active" data-section-key="overview" data-scroll-target="stat-grid">${iconHome}<span>${escapeHtml(t("navOverview"))}</span></button>
+      <button type="button" class="nav-tab-btn" data-section-key="people" data-scroll-target="admin-people-card">${iconUsers}<span>${escapeHtml(t("navPeople"))}</span></button>
+      <button type="button" class="nav-tab-btn" data-section-key="arc-followup" data-scroll-target="admin-arc-followup-box">${iconDoc}<span>${escapeHtml(t("adminPendingArcReceiptTitle"))}</span></button>
+      ${FILES_ENABLED ? `<button type="button" class="nav-tab-btn" data-section-key="reports" data-scroll-target="admin-reports-box">${iconDoc}<span>${escapeHtml(t("navReports"))}</span></button>` : ""}
+      <button type="button" class="nav-tab-btn" data-section-key="settings" data-toggle-settings="true" data-scroll-target="admin-settings-box">${iconGear}<span>${escapeHtml(t("navSettings"))}</span></button>
     `;
     mobileItems = [
-      { label: t("navOverview"), icon: iconHome, scrollTarget: "stat-grid", active: true },
-      { label: t("navPeople"), icon: iconUsers, scrollTarget: "admin-people-card" },
-      { label: t("adminPendingArcReceiptTitle"), icon: iconDoc, scrollTarget: "admin-arc-followup-box" },
-      ...(FILES_ENABLED ? [{ label: t("navReports"), icon: iconDoc, scrollTarget: "admin-reports-box" }] : []),
+      { label: t("navOverview"), icon: iconHome, sectionKey: "overview", scrollTarget: "stat-grid", active: true },
+      { label: t("navPeople"), icon: iconUsers, sectionKey: "people", scrollTarget: "admin-people-card" },
+      { label: t("adminPendingArcReceiptTitle"), icon: iconDoc, sectionKey: "arc-followup", scrollTarget: "admin-arc-followup-box" },
+      ...(FILES_ENABLED ? [{ label: t("navReports"), icon: iconDoc, sectionKey: "reports", scrollTarget: "admin-reports-box" }] : []),
       {
         label: t("navSettings"),
         icon: iconGear,
-        action: () => {
-          isAdminSettingsOpen = !isAdminSettingsOpen;
-          syncAdminSettingsVisibility(isAdminSettingsOpen);
-        }
+        sectionKey: "settings",
+        scrollTarget: "admin-settings-box"
       },
       { label: t("navMessenger"), icon: iconMsg, action: () => openMessengerDrawer() }
     ];
   }
 
-  navCenterTabs.querySelectorAll("[data-scroll-target]").forEach((btn) => {
+  navCenterTabs.querySelectorAll("[data-section-key]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      if (btn.getAttribute("data-toggle-settings") === "true") {
-        isAdminSettingsOpen = !isAdminSettingsOpen;
-        syncAdminSettingsVisibility(isAdminSettingsOpen);
-        return;
-      }
-      navCenterTabs.querySelectorAll(".nav-tab-btn").forEach((b) => {
-        if (b.getAttribute("data-toggle-settings") !== "true") {
-          b.classList.remove("active");
-        }
-      });
-      btn.classList.add("active");
-      const targetId = btn.getAttribute("data-scroll-target");
-      const targetEl = document.getElementById(targetId);
-      if (targetEl) targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
+      const sectionKey = btn.getAttribute("data-section-key");
+      navigateToPortalSection(sectionKey, { scroll: true, historyMode: "push" });
     });
   });
 
@@ -1680,7 +2511,7 @@ function renderTopbarForRole(role) {
     mobileLinksEl.innerHTML = mobileItems
       .map(
         (item, idx) => `
-          <button type="button" class="mobile-drawer-nav-item ${item.active ? "active" : ""}" data-mobile-nav-idx="${idx}">
+          <button type="button" class="mobile-drawer-nav-item ${item.active ? "active" : ""}" ${item.sectionKey ? `data-section-key="${escapeHtml(item.sectionKey)}"` : ""} data-mobile-nav-idx="${idx}">
             <span class="nav-item-left">${item.icon}<span>${escapeHtml(item.label)}</span></span>
             <span style="color: #94a3b8;">›</span>
           </button>
@@ -1692,13 +2523,10 @@ function renderTopbarForRole(role) {
       btn.addEventListener("click", () => {
         const idx = Number(btn.getAttribute("data-mobile-nav-idx"));
         const cfg = mobileItems[idx];
-        closeMobileNavDrawer();
+        closeMobileNavDrawerDom();
         if (!cfg) return;
-        mobileLinksEl.querySelectorAll(".mobile-drawer-nav-item").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        if (cfg.scrollTarget) {
-          const targetEl = document.getElementById(cfg.scrollTarget);
-          if (targetEl) targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
+        if (cfg.sectionKey) {
+          navigateToPortalSection(cfg.sectionKey, { scroll: true, historyMode: "push" });
         } else if (typeof cfg.action === "function") {
           cfg.action();
         }
@@ -1734,7 +2562,7 @@ function showSection(section) {
 
   const notifDropdown = document.getElementById("nav-notifications-dropdown");
   if (notifDropdown) notifDropdown.style.display = "none";
-  closeMobileNavDrawer();
+  closeMobileNavDrawerDom();
 
   const nextRole = section === "login" ? null : section;
   if (section !== "admin" || currentRole !== nextRole) {
@@ -1758,15 +2586,18 @@ function showSection(section) {
     const urgentModal = document.getElementById("urgent-system-alert-modal");
     if (urgentModal) urgentModal.style.display = "none";
     if (typeof closeChangePasswordModal === "function") {
-      closeChangePasswordModal(true);
+      closeChangePasswordModal(true, { syncHistory: false });
     } else {
       const cpModal = document.getElementById("change-password-modal");
       if (cpModal) cpModal.style.display = "none";
     }
+    if (typeof closePdfViewerModalDom === "function") closePdfViewerModalDom();
+    if (typeof closeDownloadReadyModalDom === "function") closeDownloadReadyModalDom();
   }
 
   currentRole = nextRole;
   renderTopbarForRole(currentRole);
+  navHistory.setRoot(section, section === "login" ? "login" : "overview");
   syncPushPermissionBannerUI();
   if (currentRole === "admin") {
     syncAdminSettingsVisibility(false);
@@ -1790,11 +2621,6 @@ async function checkAndRenderPasswordReminderBanner(personId) {
   try {
     const snap = await getDoc(doc(db, "userSettings", String(personId).toLowerCase()));
     const data = snap.exists() ? snap.data() || {} : {};
-    if (data.mustChangePassword === true) {
-      if (bannerEl) bannerEl.style.display = "none";
-      openChangePasswordModal({ forced: true });
-      return;
-    }
     const passwordChanged = data.passwordChanged === true;
     if (bannerEl) {
       bannerEl.style.display =
@@ -1839,11 +2665,27 @@ document.querySelectorAll(".auth-password-toggle").forEach((btn) => {
 });
 
 // Help / Forgot Password Links (Never reveals password formula; shows translated office contact info)
-function openForgotPasswordModal() {
+function openForgotPasswordModal({ historyMode = "push" } = {}) {
   const modal = document.getElementById("forgot-password-modal");
   const textEl = document.getElementById("forgot-password-contact-text");
   if (textEl) textEl.textContent = t("officeContactInfo");
   if (modal) modal.style.display = "flex";
+  if (historyMode === "push" && typeof navHistory !== "undefined") {
+    navHistory.pushModal("forgot-password");
+  }
+}
+
+function closeForgotPasswordModal({ syncHistory = true } = {}) {
+  if (
+    syncHistory &&
+    typeof navHistory !== "undefined" &&
+    navHistory.getState().modals?.some((m) => m.type === "forgot-password")
+  ) {
+    navHistory.dismissModal("forgot-password");
+    return;
+  }
+  const modal = document.getElementById("forgot-password-modal");
+  if (modal) modal.style.display = "none";
 }
 
 ["btn-open-login-help", "link-student-forgot", "link-mentor-forgot"].forEach((id) => {
@@ -1855,8 +2697,7 @@ function openForgotPasswordModal() {
 
 ["forgot-password-modal-close", "forgot-password-modal-ok"].forEach((id) => {
   document.getElementById(id)?.addEventListener("click", () => {
-    const modal = document.getElementById("forgot-password-modal");
-    if (modal) modal.style.display = "none";
+    closeForgotPasswordModal();
   });
 });
 
@@ -1883,7 +2724,7 @@ function resetChangePasswordModalFields() {
   });
 }
 
-function openChangePasswordModal({ forced = false } = {}) {
+function openChangePasswordModal({ forced = false, historyMode = "push" } = {}) {
   resetChangePasswordModalFields();
   isPasswordChangeForced = Boolean(forced);
   const modal = document.getElementById("change-password-modal");
@@ -1900,12 +2741,23 @@ function openChangePasswordModal({ forced = false } = {}) {
     modal.setAttribute("aria-modal", "true");
     modal.style.display = "flex";
   }
+  if (!isPasswordChangeForced && historyMode === "push" && typeof navHistory !== "undefined") {
+    navHistory.pushModal("change-password");
+  }
   document.getElementById("cp-current-password")?.focus();
 }
 
-function closeChangePasswordModal(forceIgnoreBlocking = false) {
+function closeChangePasswordModal(forceIgnoreBlocking = false, { syncHistory = true } = {}) {
   if (isPasswordChangeForced && !forceIgnoreBlocking) return;
   isPasswordChangeForced = false;
+  if (
+    syncHistory &&
+    typeof navHistory !== "undefined" &&
+    navHistory.getState().modals?.some((m) => m.type === "change-password")
+  ) {
+    navHistory.dismissModal("change-password");
+    return;
+  }
   const modal = document.getElementById("change-password-modal");
   const closeBtn = document.getElementById("change-password-modal-close");
   const cancelBtn = document.getElementById("change-password-cancel-btn");
@@ -1918,7 +2770,7 @@ function closeChangePasswordModal(forceIgnoreBlocking = false) {
 
 document.querySelectorAll(".change-password-trigger-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
-    closeMobileNavDrawer();
+    closeMobileNavDrawerDom();
     openChangePasswordModal({ forced: isPasswordChangeForced });
   });
 });
@@ -2252,8 +3104,10 @@ function clearAllCachedUserData() {
   currentUserName = "";
   currentStudentMentorId = null;
   passwordBannerDismissedThisSession = false;
-  if (typeof closeChangePasswordModal === "function") closeChangePasswordModal(true);
-  if (typeof closeCredentialsResultModal === "function") closeCredentialsResultModal();
+  if (typeof closeChangePasswordModal === "function") closeChangePasswordModal(true, { syncHistory: false });
+  if (typeof closeCredentialsResultModal === "function") closeCredentialsResultModal({ syncHistory: false });
+  if (typeof closePdfViewerModalDom === "function") closePdfViewerModalDom();
+  if (typeof closeDownloadReadyModalDom === "function") closeDownloadReadyModalDom();
   scopedRosterCache.clear();
   acknowledgedUrgentIdsInMemory.clear();
   pushedUrgentIdsInMemory.clear();
@@ -3063,14 +3917,33 @@ document.getElementById("task-doc-input")?.addEventListener("change", async (e) 
   });
 });
 
-document.getElementById("btn-view-arc-guide-upnext")?.addEventListener("click", () => {
+function openArcGuideModal({ historyMode = "push" } = {}) {
   const modal = document.getElementById("arc-guide-modal");
   if (modal) modal.style.display = "flex";
+  if (historyMode === "push" && typeof navHistory !== "undefined") {
+    navHistory.pushModal("arc-guide");
+  }
+}
+
+function closeArcGuideModal({ syncHistory = true } = {}) {
+  if (
+    syncHistory &&
+    typeof navHistory !== "undefined" &&
+    navHistory.getState().modals?.some((m) => m.type === "arc-guide")
+  ) {
+    navHistory.dismissModal("arc-guide");
+    return;
+  }
+  const modal = document.getElementById("arc-guide-modal");
+  if (modal) modal.style.display = "none";
+}
+
+document.getElementById("btn-view-arc-guide-upnext")?.addEventListener("click", () => {
+  openArcGuideModal();
 });
 ["arc-guide-modal-close", "arc-guide-modal-ok-btn"].forEach((btnId) => {
   document.getElementById(btnId)?.addEventListener("click", () => {
-    const modal = document.getElementById("arc-guide-modal");
-    if (modal) modal.style.display = "none";
+    closeArcGuideModal();
   });
 });
 
@@ -3249,12 +4122,7 @@ async function loadMentorDashboard(mentorId, mentorName) {
         `;
 
         document.getElementById("btn-mentor-warn-submit-now")?.addEventListener("click", async () => {
-          if (!FILES_ENABLED) return;
-          const modal = document.getElementById("monthly-report-modal");
-          const monthInput = document.getElementById("report-month-input");
-          if (monthInput) monthInput.value = warnMonthKey;
-          if (modal) modal.style.display = "flex";
-          await refreshMentorReportModalState();
+          await openMentorReportModal({ preferredMonth: warnMonthKey });
         });
       }
     }
@@ -3338,33 +4206,16 @@ async function loadMentorDashboard(mentorId, mentorName) {
           const fid = btn.getAttribute("data-mentor-view-pdf");
           const targetFile = allMyFiles.find((f) => f.fileId === fid);
           if (!hasStoredFile(targetFile)) return;
-          const pendingTab = window.open("", "_blank");
-          try {
-            const url = await resolveFileObjectUrl(targetFile, "application/pdf");
-            if (!url) {
-              if (pendingTab) pendingTab.close();
-              showToast(t("syncErrorTitle"), t("noStoragePdfToView"), "error");
-              return;
-            }
-            if (pendingTab) {
-              try {
-                pendingTab.opener = null;
-                pendingTab.location.href = url;
-                return;
-              } catch (_) {}
-            }
-            window.open(url, "_blank", "noopener");
-          } catch (err) {
-            if (pendingTab) {
-              try { pendingTab.close(); } catch (_) {}
-            }
-            console.error("[Storage] Mentor PDF open failed:", err?.code, err?.message, err);
-            showToast(
-              t("syncErrorTitle"),
-              t("filePreviewLoadFailed", { code: err?.code || err?.message || "unknown" }),
-              "error"
-            );
-          }
+          const fileName = normalizeDownloadFileName(
+            targetFile.fileName || targetFile.name || "report.pdf",
+            "report.pdf",
+            "application/pdf"
+          );
+          await openPdfViewerModal({
+            fileEntry: targetFile,
+            fileName,
+            title: targetFile.name || fileName
+          });
         });
       });
 
@@ -3373,21 +4224,12 @@ async function loadMentorDashboard(mentorId, mentorName) {
           const fid = btn.getAttribute("data-mentor-download-pdf");
           const targetFile = allMyFiles.find((f) => f.fileId === fid);
           if (!hasStoredFile(targetFile)) return;
-          try {
-            const url = await resolveFileObjectUrl(targetFile, "application/pdf");
-            if (!url) {
-              showToast(t("syncErrorTitle"), t("noStoragePdfToView"), "error");
-              return;
-            }
-            triggerDownloadFromUrl(url, targetFile.fileName || targetFile.name || "report.pdf");
-          } catch (err) {
-            console.error("[Storage] Mentor PDF download failed:", err?.code, err?.message, err);
-            showToast(
-              t("syncErrorTitle"),
-              t("filePreviewLoadFailed", { code: err?.code || err?.message || "unknown" }),
-              "error"
-            );
-          }
+          const fileName = normalizeDownloadFileName(
+            targetFile.fileName || targetFile.name || "report.pdf",
+            "report.pdf",
+            "application/pdf"
+          );
+          await downloadFileEntry(targetFile, fileName);
         });
       });
     }
@@ -3442,7 +4284,42 @@ async function loadMentorDashboard(mentorId, mentorName) {
   await renderAnnouncementsForStudentAndMentor();
   await checkAndDisplayUrgentSystemAlerts(true);
   await refreshMessengerUnreadBadges(false);
+
+  // Sync Mentees Progress collapsible state: collapsed by default on mobile (<= 768px), expanded on desktop
+  isMenteesProgressExpanded = typeof window !== "undefined" ? window.innerWidth > 768 : true;
+  syncMenteesProgressAccordionUI(studentRosterDocs.length);
 }
+
+let lastMentorStudentsCount = 0;
+
+function syncMenteesProgressAccordionUI(studentCount = lastMentorStudentsCount) {
+  if (typeof studentCount === "number") {
+    lastMentorStudentsCount = studentCount;
+  }
+  const btn = document.getElementById("btn-toggle-mentees-progress");
+  const body = document.getElementById("mentees-progress-body");
+  const chevron = document.getElementById("mentees-progress-chevron");
+  const countEl = document.getElementById("mentees-progress-count-label");
+
+  if (countEl) {
+    countEl.textContent = t("menteesProgressCount", { count: lastMentorStudentsCount });
+  }
+  if (btn) {
+    btn.setAttribute("aria-expanded", isMenteesProgressExpanded ? "true" : "false");
+  }
+  if (body) {
+    body.style.display = isMenteesProgressExpanded ? "" : "none";
+  }
+  if (chevron) {
+    chevron.textContent = isMenteesProgressExpanded ? "▲" : "▼";
+  }
+}
+
+document.getElementById("btn-toggle-mentees-progress")?.addEventListener("click", () => {
+  isMenteesProgressExpanded = !isMenteesProgressExpanded;
+  syncMenteesProgressAccordionUI();
+});
+syncMenteesProgressAccordionUI(0);
 
 function renderMentorStudentCards(students, checklistMap) {
   const container = document.getElementById("mentee-list");
@@ -3827,13 +4704,28 @@ async function refreshMentorReportModalState() {
   });
 });
 
-async function openMentorReportModal() {
+function closeMentorReportModal({ syncHistory = true } = {}) {
+  if (
+    syncHistory &&
+    typeof navHistory !== "undefined" &&
+    navHistory.getState().modals?.some((m) => m.type === "monthly-report")
+  ) {
+    navHistory.dismissModal("monthly-report");
+    return;
+  }
+  const modal = document.getElementById("monthly-report-modal");
+  if (modal) modal.style.display = "none";
+}
+
+async function openMentorReportModal({ historyMode = "push", preferredMonth = null } = {}) {
   if (!FILES_ENABLED) return;
   const modal = document.getElementById("monthly-report-modal");
   const monthInput = document.getElementById("report-month-input");
 
   // Auto-advance month picker to the next unsubmitted cycle month so previous months are never accidentally targeted
-  if (currentUserId && monthInput) {
+  if (preferredMonth && monthInput) {
+    monthInput.value = preferredMonth;
+  } else if (currentUserId && monthInput) {
     await loadPortalConfig({ silent: true });
     const configuredMonths = getConfiguredReportingMonths();
     const myIdLower = String(currentUserId).trim().toLowerCase();
@@ -3850,18 +4742,24 @@ async function openMentorReportModal() {
     }
   }
 
-  if (modal) modal.style.display = "flex";
+  if (modal) {
+    modal.style.display = "flex";
+    if (historyMode === "push" && typeof navHistory !== "undefined") {
+      navHistory.pushModal("monthly-report");
+    }
+  }
   await refreshMentorReportModalState();
 }
 
 ["mentor-open-report-btn", "mentor-open-report-btn-2"].forEach((id) => {
-  document.getElementById(id)?.addEventListener("click", openMentorReportModal);
+  document.getElementById(id)?.addEventListener("click", () => {
+    openMentorReportModal();
+  });
 });
 
 ["monthly-report-modal-close", "monthly-report-cancel-btn"].forEach((id) => {
   document.getElementById(id)?.addEventListener("click", () => {
-    const modal = document.getElementById("monthly-report-modal");
-    if (modal) modal.style.display = "none";
+    closeMentorReportModal();
   });
 });
 
@@ -4055,8 +4953,7 @@ document.getElementById("monthly-report-form")?.addEventListener("submit", async
       const sessionsInput = document.getElementById("report-sessions-input");
       if (sessionsInput) sessionsInput.value = "0";
 
-      const modal = document.getElementById("monthly-report-modal");
-      if (modal) modal.style.display = "none";
+      closeMentorReportModal();
 
       const newTotal = existingTotalSessions + sessions;
       showToast(
@@ -4122,7 +5019,16 @@ async function loadAdminDashboard() {
     adminChecklistsMap[c._id] = c;
   });
 
-  adminReportsList = allReports.sort((a, b) =>
+  // Clean up any orphaned monthlyReports whose mentorId no longer exists in active mentors
+  const activeReports = filterActiveMentorReports(allReports, adminRosterMentors);
+  if (FILES_ENABLED && allReports.length > 0) {
+    const orphanedReports = findOrphanedMentorReports(allReports, adminRosterMentors);
+    if (orphanedReports.length > 0) {
+      await deleteReportDocsAndStorage(orphanedReports);
+    }
+  }
+
+  adminReportsList = activeReports.sort((a, b) =>
     String(b.submittedAt || "").localeCompare(String(a.submittedAt || ""))
   );
   adminAnnouncementsList = cleanedAnnouncements.sort((a, b) =>
@@ -4130,6 +5036,62 @@ async function loadAdminDashboard() {
   );
 
   renderAdminAll();
+}
+
+async function deleteReportDocsAndStorage(reportDocs = []) {
+  if (!Array.isArray(reportDocs) || reportDocs.length === 0) return;
+  const deletedDocIds = new Set();
+
+  for (const rep of reportDocs) {
+    if (!rep || !rep._id) continue;
+    const files = Array.isArray(rep.files) ? rep.files : [];
+    for (const f of files) {
+      const storagePath = String(f?.storagePath || "").trim();
+      if (storagePath && storage) {
+        try {
+          await deleteObject(storageRef(storage, storagePath));
+        } catch (_) {
+          // Non-blocking: Storage file may already be deleted or restricted by create-only rules
+        }
+      }
+    }
+    try {
+      await dbDeleteDoc("monthlyReports", rep._id);
+      deletedDocIds.add(rep._id);
+    } catch (_) {}
+  }
+
+  if (deletedDocIds.size > 0) {
+    adminReportsList = adminReportsList.filter((r) => !deletedDocIds.has(r._id));
+  }
+}
+
+async function cascadeDeleteReportsForMentors(mentorIds = []) {
+  if (!FILES_ENABLED || !Array.isArray(mentorIds) || mentorIds.length === 0) return;
+  const idSet = new Set(
+    mentorIds.map((id) => String(id || "").trim().toLowerCase()).filter(Boolean)
+  );
+  if (idSet.size === 0) return;
+
+  const docsById = new Map();
+  adminReportsList.forEach((r) => {
+    const mId = String(r?.mentorId ?? r?.mentor_id ?? "").trim().toLowerCase();
+    if (mId && idSet.has(mId) && r?._id) {
+      docsById.set(r._id, r);
+    }
+  });
+
+  // Also query Firestore directly so reports not currently in memory are deleted too
+  for (const mId of idSet) {
+    try {
+      const queried = await dbQuery("monthlyReports", where("mentorId", "==", mId));
+      queried.forEach((r) => {
+        if (r?._id) docsById.set(r._id, r);
+      });
+    } catch (_) {}
+  }
+
+  await deleteReportDocsAndStorage(Array.from(docsById.values()));
 }
 
 function renderAdminAll() {
@@ -4162,8 +5124,9 @@ function renderAdminAll() {
   const avgCompletionPct = totalStudents > 0 ? Math.round(totalPctSum / totalStudents) : 0;
   const activeMentorIdSet = getActiveMentorIdSet(adminRosterMentors);
   const unassignedStudents = adminRosterStudents.filter((s) => isStudentUnassigned(s, activeMentorIdSet));
+  const activeReports = filterActiveMentorReports(adminReportsList, adminRosterMentors);
   const pendingReportsCount = FILES_ENABLED
-    ? adminReportsList.filter((r) => r.status !== "reviewed").length
+    ? activeReports.filter((r) => r.status !== "reviewed").length
     : 0;
   const avgStudentsPerMentor =
     totalMentors > 0 ? (totalStudents / totalMentors).toFixed(1).replace(/\.0$/, "") : "0";
@@ -4240,19 +5203,44 @@ function renderAdminAll() {
   // 7. Render Portal & ARC Deadline Settings Panel
   renderAdminSettingsPanel();
 
-  // 8. Populate Mentor Select Dropdown in Add Person Modal (including Department)
+  // 8. Populate Mentor Select Dropdown in Add Person Modal (Country -> Department sorted)
+  populateAddPersonMentorDropdown();
+}
+
+function populateAddPersonMentorDropdown(
+  studentCountry = document.getElementById("roster-country")?.value || "",
+  studentDepartment = document.getElementById("roster-department")?.value || ""
+) {
   const mentorSelect = document.getElementById("roster-mentor-id");
-  if (mentorSelect) {
-    mentorSelect.innerHTML =
-      `<option value="">${escapeHtml(t("autoAssignByDeptOption"))}</option>` +
-      adminRosterMentors
-        .map(
-          (m) =>
-            `<option value="${escapeHtml(m._id)}">${escapeHtml(m.name || m._id)} (${escapeHtml(m._id)}${
-              m.department ? ` · ${escapeHtml(m.department)}` : ""
-            })</option>`
-        )
-        .join("");
+  if (!mentorSelect) return;
+  const previousVal = mentorSelect.value;
+  const sorted = sortMentorsForStudent(
+    adminRosterMentors.map((m) => ({ ...m, id: m._id })),
+    studentCountry,
+    studentDepartment
+  );
+
+  mentorSelect.innerHTML =
+    `<option value="">${escapeHtml(t("autoAssignByDeptOption"))}</option>` +
+    sorted
+      .map(({ mentor: m, matchTier }) => {
+        const mCountry = formatCountryLabel(m.country);
+        const mDept = formatDepartmentLabel(m.department);
+        const tierBadge =
+          matchTier === 1
+            ? ` ★ ${t("recommendedSameCountryDept")}`
+            : matchTier === 2
+              ? ` · ${t("sameCountryMatch")}`
+              : matchTier === 3
+                ? ` · ${t("sameDepartmentMatch")}`
+                : "";
+        const metaParts = [m._id, mCountry, mDept].filter(Boolean).join(" · ");
+        return `<option value="${escapeHtml(m._id)}">${escapeHtml(m.name || m._id)} (${escapeHtml(metaParts)})${escapeHtml(tierBadge)}</option>`;
+      })
+      .join("");
+
+  if (previousVal && sorted.some(({ mentor }) => mentor._id === previousVal)) {
+    mentorSelect.value = previousVal;
   }
 }
 
@@ -4531,10 +5519,22 @@ function updateAdminArcWarningStatusUI() {
   }
 }
 
+function closeArcWarningConfirmModal({ syncHistory = true } = {}) {
+  if (
+    syncHistory &&
+    typeof navHistory !== "undefined" &&
+    navHistory.getState().modals?.some((m) => m.type === "arc-warning-confirm")
+  ) {
+    navHistory.dismissModal("arc-warning-confirm");
+    return;
+  }
+  const modal = document.getElementById("arc-warning-confirm-modal");
+  if (modal) modal.style.display = "none";
+}
+
 ["arc-warning-confirm-close", "arc-warning-confirm-ok"].forEach((id) => {
   document.getElementById(id)?.addEventListener("click", () => {
-    const modal = document.getElementById("arc-warning-confirm-modal");
-    if (modal) modal.style.display = "none";
+    closeArcWarningConfirmModal();
   });
 });
 
@@ -4619,7 +5619,10 @@ document.getElementById("btn-broadcast-arc-warning")?.addEventListener("click", 
         message: dlInfo.personalizedMessage
       });
     }
-    if (confirmModal) confirmModal.style.display = "flex";
+    if (confirmModal) {
+      confirmModal.style.display = "flex";
+      if (typeof navHistory !== "undefined") navHistory.pushModal("arc-warning-confirm");
+    }
   } catch (err) {
     if (!err?._syncToastShown) {
       showToast(
@@ -4634,14 +5637,7 @@ document.getElementById("btn-broadcast-arc-warning")?.addEventListener("click", 
   }
 });
 
-// ---------- PEOPLE OVERVIEW, COLLAPSIBLE ACCORDION & DEPARTMENT FILTERING ----------
-function normalizeDepartmentKey(dept) {
-  return String(dept || "")
-    .trim()
-    .replace(/\s+/g, " ")
-    .toLowerCase();
-}
-
+// ---------- PEOPLE OVERVIEW, COLLAPSIBLE ACCORDION & DEPARTMENT/COUNTRY FILTERING ----------
 function formatDepartmentLabel(dept) {
   const cleaned = String(dept || "").trim().replace(/\s+/g, " ");
   return cleaned || "";
@@ -4746,6 +5742,58 @@ function syncDepartmentFilterDropdown() {
       .join("");
 }
 
+function syncCountryFilterDropdown() {
+  const countrySelect = document.getElementById("admin-filter-country");
+  if (!countrySelect) return;
+
+  const countryLabelMap = new Map();
+  const countryCountMap = new Map();
+
+  const activeMentorIdSet = getActiveMentorIdSet(adminRosterMentors);
+  let sourceList = adminRosterStudents;
+  if (activePeopleTab === "mentors") {
+    sourceList = adminRosterMentors;
+  } else if (activePeopleTab === "unassigned") {
+    sourceList = adminRosterStudents.filter((s) => isStudentUnassigned(s, activeMentorIdSet));
+  }
+
+  [...adminRosterStudents, ...adminRosterMentors].forEach((person) => {
+    const label = formatCountryLabel(person?.country);
+    if (!label) return;
+    const key = normalizeCountryKey(label);
+    if (!countryLabelMap.has(key)) {
+      countryLabelMap.set(key, label);
+      countryCountMap.set(key, 0);
+    }
+  });
+
+  sourceList.forEach((person) => {
+    const label = formatCountryLabel(person?.country);
+    if (!label) return;
+    const key = normalizeCountryKey(label);
+    countryCountMap.set(key, (countryCountMap.get(key) || 0) + 1);
+  });
+
+  if (adminCountryFilter !== "all" && !countryLabelMap.has(adminCountryFilter)) {
+    adminCountryFilter = "all";
+  }
+
+  const sortedCountryEntries = Array.from(countryLabelMap.entries()).sort((a, b) =>
+    a[1].localeCompare(b[1])
+  );
+
+  countrySelect.innerHTML =
+    `<option value="all" ${adminCountryFilter === "all" ? "selected" : ""}>${escapeHtml(t("allCountriesOption"))}</option>` +
+    sortedCountryEntries
+      .map(([key, label]) => {
+        const count = countryCountMap.get(key) || 0;
+        return `<option value="${escapeHtml(key)}" ${
+          adminCountryFilter === key ? "selected" : ""
+        }>${escapeHtml(label)} (${count})</option>`;
+      })
+      .join("");
+}
+
 function renderAdminPeopleOverview(avgCompletionPct, unassignedStudents) {
   const tabStuCount = document.getElementById("people-tab-students-count");
   const tabMenCount = document.getElementById("people-tab-mentors-count");
@@ -4807,6 +5855,7 @@ function renderDetailedRosterTable() {
   const deleteLabel = document.getElementById("label-delete-selected-students");
   if (!listEl) return;
 
+  syncCountryFilterDropdown();
   syncDepartmentFilterDropdown();
 
   if (!isPeopleRosterExpanded) {
@@ -4815,6 +5864,13 @@ function renderDetailedRosterTable() {
   }
 
   const q = (document.getElementById("admin-search-students")?.value || "").trim().toLowerCase();
+  const countrySelectVal = (
+    document.getElementById("admin-filter-country")?.value ||
+    adminCountryFilter ||
+    "all"
+  ).toLowerCase();
+  adminCountryFilter = countrySelectVal;
+
   const deptSelectVal = (
     document.getElementById("admin-filter-department")?.value ||
     adminDepartmentFilter ||
@@ -4833,6 +5889,10 @@ function renderDetailedRosterTable() {
   }
 
   const filtered = records.filter((r) => {
+    if (countrySelectVal !== "all") {
+      const personCountryKey = normalizeCountryKey(r.country);
+      if (personCountryKey !== countrySelectVal) return false;
+    }
     if (deptSelectVal !== "all") {
       const personDeptKey = normalizeDepartmentKey(r.department);
       if (personDeptKey !== deptSelectVal) return false;
@@ -4840,11 +5900,13 @@ function renderDetailedRosterTable() {
     if (!q) return true;
     const isUnassignedRow = r.role === "student" && isStudentUnassigned(r, activeMentorIdSet);
     const effectiveMentorId = isUnassignedRow ? "unassigned" : String(r.mentorId || "").toLowerCase();
+    const countryText = String(r.country || "").toLowerCase();
     const deptText = String(r.department || "").toLowerCase();
     const emailText = String(r.email || "").toLowerCase();
     return (
       String(r._id || "").toLowerCase().includes(q) ||
       String(r.name || "").toLowerCase().includes(q) ||
+      countryText.includes(q) ||
       deptText.includes(q) ||
       emailText.includes(q) ||
       effectiveMentorId.includes(q)
@@ -4902,6 +5964,7 @@ function renderDetailedRosterTable() {
               const monthAgg = getMentorMonthAggregatedData(m._id, currentFocusMonth, adminReportsList);
               const mFiles = monthAgg.filesCount;
               const isChecked = selectedRosterIds.has(m._id) ? "checked" : "";
+              const mCountryLabel = formatCountryLabel(m.country);
               const mDeptLabel = formatDepartmentLabel(m.department);
               return `
                 <tr>
@@ -4911,9 +5974,16 @@ function renderDetailedRosterTable() {
                       <div class="table-avatar-sm">${escapeHtml(getInitials(m.name || m._id))}</div>
                       <div class="table-student-info">
                         <strong>${escapeHtml(m.name || m._id)}</strong>
-                        <span class="dept-badge-pill ${mDeptLabel ? "" : "unassigned-dept"}">
-                          🏛️ ${escapeHtml(mDeptLabel || t("generalMentorBadge"))}
-                        </span>
+                        <div style="display: flex; gap: 4px; flex-wrap: wrap; align-items: center;">
+                          ${
+                            mCountryLabel
+                              ? `<span class="country-badge-pill">🌍 ${escapeHtml(mCountryLabel)}</span>`
+                              : ""
+                          }
+                          <span class="dept-badge-pill ${mDeptLabel ? "" : "unassigned-dept"}">
+                            🏛️ ${escapeHtml(mDeptLabel || t("generalMentorBadge"))}
+                          </span>
+                        </div>
                       </div>
                     </div>
                   </td>
@@ -4971,41 +6041,55 @@ function renderDetailedRosterTable() {
                 ? t("arcReceiptStatusReceived")
                 : t("arcReceiptStatusNotReceived");
               const isChecked = selectedRosterIds.has(s._id) ? "checked" : "";
+              const sCountryLabel = formatCountryLabel(s.country);
               const sDeptLabel = formatDepartmentLabel(s.department);
-              const sDeptKey = normalizeDepartmentKey(sDeptLabel);
 
-              // Sort same-department mentors first in the inline selector
-              const sortedMentorsForStudent = [...adminRosterMentors].sort((a, b) => {
-                const aSame = sDeptKey && normalizeDepartmentKey(a.department) === sDeptKey ? 0 : 1;
-                const bSame = sDeptKey && normalizeDepartmentKey(b.department) === sDeptKey ? 0 : 1;
-                if (aSame !== bSame) return aSame - bSame;
-                return String(a.name || a._id).localeCompare(String(b.name || b._id));
-              });
+              // Sort mentors by Priority: Same Country & Dept (1) -> Same Country (2) -> Same Dept (3) -> Other (4)
+              const sortedMentorsForStudent = sortMentorsForStudent(
+                adminRosterMentors.map((m) => ({ ...m, id: m._id })),
+                sCountryLabel,
+                sDeptLabel
+              );
 
               const mentorOptions =
                 `<option value="">${escapeHtml(t("unassignedOption"))}</option>` +
                 sortedMentorsForStudent
-                  .map((m) => {
+                  .map(({ mentor: m, matchTier }) => {
+                    const mCountry = formatCountryLabel(m.country);
                     const mDept = formatDepartmentLabel(m.department);
+                    const tierTag =
+                      matchTier === 1
+                        ? ` ★ ${t("recommendedSameCountryDept")}`
+                        : matchTier === 2
+                          ? ` · ${t("sameCountryMatch")}`
+                          : matchTier === 3
+                            ? ` · ${t("sameDepartmentMatch")}`
+                            : "";
+                    const metaParts = [m._id, mCountry, mDept].filter(Boolean).join(" · ");
                     return `<option value="${escapeHtml(m._id)}" ${
                       String(s.mentorId || "").toLowerCase() === String(m._id).toLowerCase() ? "selected" : ""
-                    }>${escapeHtml(m.name || m._id)} (${escapeHtml(m._id)}${
-                      mDept ? ` · ${escapeHtml(mDept)}` : ""
-                    })</option>`;
+                    }>${escapeHtml(m.name || m._id)} (${escapeHtml(metaParts)})${escapeHtml(tierTag)}</option>`;
                   })
                   .join("");
 
               return `
-                <tr data-student-row-id="${escapeHtml(s._id)}" data-student-department="${escapeHtml(sDeptLabel)}">
+                <tr data-student-row-id="${escapeHtml(s._id)}" data-student-country="${escapeHtml(sCountryLabel)}" data-student-department="${escapeHtml(sDeptLabel)}">
                   <td><input type="checkbox" class="roster-row-cb" data-id="${escapeHtml(s._id)}" ${isChecked} /></td>
                   <td>
                     <div class="table-student-cell">
                       <div class="table-avatar-sm">${escapeHtml(getInitials(s.name || s._id))}</div>
                       <div class="table-student-info">
                         <strong>${escapeHtml(s.name || s._id)}</strong>
-                        <span class="dept-badge-pill ${sDeptLabel ? "" : "unassigned-dept"}">
-                          🎓 ${escapeHtml(sDeptLabel || t("unassignedDeptBadge"))}
-                        </span>
+                        <div style="display: flex; gap: 4px; flex-wrap: wrap; align-items: center;">
+                          ${
+                            sCountryLabel
+                              ? `<span class="country-badge-pill">🌍 ${escapeHtml(sCountryLabel)}</span>`
+                              : ""
+                          }
+                          <span class="dept-badge-pill ${sDeptLabel ? "" : "unassigned-dept"}">
+                            🎓 ${escapeHtml(sDeptLabel || t("unassignedDeptBadge"))}
+                          </span>
+                        </div>
                         ${
                           s.email
                             ? `<span style="font-size: 11px; color: #64748b;">${escapeHtml(s.email)}</span>`
@@ -5107,6 +6191,7 @@ function renderDetailedRosterTable() {
         try {
           await dbDeleteDoc("roster", id, { onRetry: performDeletePerson });
           await dbDeleteDoc("checklists", id, { onRetry: performDeletePerson });
+          await cascadeDeleteReportsForMentors([idLower]);
 
           // If a mentor was deleted, clear mentorId on any students previously assigned to them
           const affectedStudents = adminRosterStudents.filter(
@@ -5141,117 +6226,9 @@ function renderDetailedRosterTable() {
   });
 }
 
-// ---------- ADMIN ACCOUNT PROVISIONING, PASSWORD RESET & CREDENTIALS MODAL ----------
-let lastIssuedCredentials = [];
+// ---------- ADMIN ACCOUNT PROVISIONING & PASSWORD RESET (<id>@ks) ----------
 let pendingCsvProvisionIds = [];
 let isAccountOperationRunning = false;
-
-function openCredentialsResultModal({ mode = "provision", credentials = [] } = {}) {
-  const modal = document.getElementById("credentials-result-modal");
-  const titleEl = document.getElementById("credentials-modal-title");
-  const summaryEl = document.getElementById("credentials-modal-summary");
-  const emptyEl = document.getElementById("credentials-empty-msg");
-  const tableWrapEl = document.getElementById("credentials-table-wrap");
-  const tbodyEl = document.getElementById("credentials-modal-tbody");
-  const downloadBtn = document.getElementById("btn-download-credentials-csv");
-
-  lastIssuedCredentials = Array.isArray(credentials)
-    ? credentials.map((c) => ({
-        id: String(c?.id || "").trim().toLowerCase(),
-        name: String(c?.name || c?.id || ""),
-        role: String(c?.role || "student"),
-        tempPassword: String(c?.tempPassword || "")
-      }))
-    : [];
-
-  if (titleEl) {
-    const titleKey =
-      mode === "reset"
-        ? "credentialsModalTitleReset"
-        : mode === "migration"
-          ? "credentialsModalTitleMigration"
-          : "credentialsModalTitleProvision";
-    titleEl.textContent = t(titleKey);
-  }
-
-  if (lastIssuedCredentials.length === 0) {
-    if (summaryEl) {
-      summaryEl.textContent = "";
-      summaryEl.style.display = "none";
-    }
-    if (emptyEl) {
-      emptyEl.textContent = t(
-        mode === "migration" ? "credentialsNoneToSecure" : "credentialsNoneProvisioned"
-      );
-      emptyEl.style.display = "block";
-    }
-    if (tableWrapEl) tableWrapEl.style.display = "none";
-    if (downloadBtn) downloadBtn.style.display = "none";
-    if (tbodyEl) tbodyEl.innerHTML = "";
-  } else {
-    if (summaryEl) {
-      summaryEl.textContent = t("credentialsCreatedSummary", {
-        count: lastIssuedCredentials.length
-      });
-      summaryEl.style.display = "block";
-    }
-    if (emptyEl) emptyEl.style.display = "none";
-    if (tableWrapEl) tableWrapEl.style.display = "block";
-    if (downloadBtn) downloadBtn.style.display = "inline-flex";
-    if (tbodyEl) {
-      tbodyEl.innerHTML = lastIssuedCredentials
-        .map(
-          (item) => `
-            <tr>
-              <td><strong>${escapeHtml(item.id)}</strong></td>
-              <td>${escapeHtml(item.name)}</td>
-              <td>${escapeHtml(item.role)}</td>
-              <td><code style="font-size: 13px; font-weight: 700; letter-spacing: 0.04em; background: #f1f5f9; padding: 3px 8px; border-radius: 6px; user-select: all;">${escapeHtml(item.tempPassword)}</code></td>
-            </tr>
-          `
-        )
-        .join("");
-    }
-  }
-
-  if (modal) modal.style.display = "flex";
-}
-
-function closeCredentialsResultModal() {
-  lastIssuedCredentials = [];
-  const modal = document.getElementById("credentials-result-modal");
-  const tbodyEl = document.getElementById("credentials-modal-tbody");
-  const summaryEl = document.getElementById("credentials-modal-summary");
-  if (tbodyEl) tbodyEl.innerHTML = "";
-  if (summaryEl) summaryEl.textContent = "";
-  if (modal) modal.style.display = "none";
-}
-
-function downloadCredentialsCsv() {
-  if (!Array.isArray(lastIssuedCredentials) || lastIssuedCredentials.length === 0) return;
-  const rows = [
-    ["id", "name", "role", "temp_password"],
-    ...lastIssuedCredentials.map((c) => [c.id, c.name, c.role, c.tempPassword])
-  ];
-  const csvContent = rows
-    .map((r) => r.map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`).join(","))
-    .join("\n");
-  const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `ksu_compass_credentials_${new Date().toISOString().slice(0, 10)}.csv`;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-
-  showToast(
-    t("toastCredentialsCsvDownloadedTitle"),
-    t("toastCredentialsCsvDownloadedMsg"),
-    "warning"
-  );
-}
 
 async function invokeAdminAccountCallable(fnName, payload = {}) {
   if (currentRole !== "admin") {
@@ -5278,8 +6255,27 @@ async function runAdminCredentialsAction({
   }
   try {
     const data = await invokeAdminAccountCallable(fnName, payload);
-    const list = Array.isArray(data) ? data : data && data.tempPassword ? [data] : [];
-    openCredentialsResultModal({ mode, credentials: list });
+    if (mode === "reset" && data && data.id) {
+      showToast(
+        t("toastPasswordResetTitle"),
+        t("toastPasswordResetMsg", {
+          id: data.id,
+          password: data.initialPassword || `${String(data.id).replace(/^a(?=\d)/i, "")}@ks`
+        }),
+        "success"
+      );
+    } else {
+      const list = Array.isArray(data) ? data : [];
+      if (list.length > 0) {
+        showToast(
+          t("toastAccountsCreatedTitle"),
+          t("toastAccountsCreatedMsg", { count: list.length }),
+          "success"
+        );
+      } else {
+        showToast(t("toastAccountsCreatedTitle"), t("toastNoNewAccountsMsg"), "info");
+      }
+    }
   } catch (err) {
     const code = String(err?.code || err?.message || "unknown");
     console.error(`[Accounts] Callable ${fnName} failed:`, err?.code, err?.message, err);
@@ -5303,16 +6299,6 @@ document.getElementById("btn-provision-accounts")?.addEventListener("click", asy
     mode: "provision",
     triggerBtn: e.currentTarget,
     busyKey: "provisioningAccountsBtnBusy"
-  });
-});
-
-document.getElementById("btn-secure-default-accounts")?.addEventListener("click", async (e) => {
-  await runAdminCredentialsAction({
-    fnName: "resetDefaultPasswordAccounts",
-    payload: {},
-    mode: "migration",
-    triggerBtn: e.currentTarget,
-    busyKey: "securingDefaultAccountsBtnBusy"
   });
 });
 
@@ -5383,20 +6369,6 @@ document.getElementById("btn-migrate-legacy-chats")?.addEventListener("click", a
   });
 });
 
-document.getElementById("btn-download-credentials-csv")?.addEventListener("click", () => {
-  downloadCredentialsCsv();
-});
-
-["credentials-modal-close", "credentials-modal-ok"].forEach((id) => {
-  document.getElementById(id)?.addEventListener("click", closeCredentialsResultModal);
-});
-
-document.getElementById("credentials-result-modal")?.addEventListener("click", (e) => {
-  if (e.target?.id === "credentials-result-modal") {
-    closeCredentialsResultModal();
-  }
-});
-
 // People Tabs Switching & Single-Tab Accordion Toggle ("Students [X] ▼/▲", "Mentors [X]", "Unassigned [X]")
 document.querySelectorAll("[data-people-tab]").forEach((btn) => {
   btn.addEventListener("click", (e) => {
@@ -5407,39 +6379,91 @@ document.querySelectorAll("[data-people-tab]").forEach((btn) => {
 });
 
 document.getElementById("admin-search-students")?.addEventListener("input", renderDetailedRosterTable);
+document.getElementById("admin-filter-country")?.addEventListener("change", (e) => {
+  adminCountryFilter = (e.target?.value || "all").toLowerCase();
+  renderDetailedRosterTable();
+});
 document.getElementById("admin-filter-department")?.addEventListener("change", (e) => {
   adminDepartmentFilter = (e.target?.value || "all").toLowerCase();
   renderDetailedRosterTable();
 });
+document.getElementById("roster-country")?.addEventListener("input", () => {
+  populateAddPersonMentorDropdown();
+});
+document.getElementById("roster-department")?.addEventListener("input", () => {
+  populateAddPersonMentorDropdown();
+});
 
-// Bulk Delete Selected Students / Mentors
-document.getElementById("btn-delete-selected-students")?.addEventListener("click", async () => {
+// Bulk Delete Selected Students / Mentors (Batched 200 records = 400 ops per commit)
+let isBulkDeleteRunning = false;
+document.getElementById("btn-delete-selected-students")?.addEventListener("click", async (e) => {
+  if (isBulkDeleteRunning) return;
   const ids = Array.from(selectedRosterIds);
   if (ids.length === 0) return;
+
+  const btn = e.currentTarget;
+  const labelEl = document.getElementById("label-delete-selected-students");
+  const origLabel = labelEl ? labelEl.textContent : "";
+  isBulkDeleteRunning = true;
+  if (btn) btn.disabled = true;
 
   const performBatchDelete = async () => {
     try {
       const deletedLowerSet = new Set(ids.map((id) => String(id || "").toLowerCase()));
-      for (const id of ids) {
-        await dbDeleteDoc("roster", id, { onRetry: performBatchDelete });
-        await dbDeleteDoc("checklists", id, { onRetry: performBatchDelete });
+      const deletedMentorIds = adminRosterMentors
+        .map((m) => String(m._id || "").toLowerCase())
+        .filter((mId) => deletedLowerSet.has(mId));
+
+      const DELETE_BATCH_SIZE = 200; // 200 * 2 docs = 400 ops (< Firestore 500 cap)
+      for (let start = 0; start < ids.length; start += DELETE_BATCH_SIZE) {
+        const chunk = ids.slice(start, start + DELETE_BATCH_SIZE);
+        if (labelEl) {
+          labelEl.textContent = `🗑️ Deleting ${Math.min(start + chunk.length, ids.length)} / ${ids.length}...`;
+        }
+        const batch = writeBatch(db);
+        chunk.forEach((id) => {
+          batch.delete(doc(db, "roster", id));
+          batch.delete(doc(db, "checklists", id));
+          scopedRosterCache.delete(String(id || "").toLowerCase());
+        });
+        await batch.commit();
       }
 
-      // Unassign any remaining students who were assigned to a deleted mentor
-      const affectedStudents = adminRosterStudents.filter(
-        (s) =>
-          !deletedLowerSet.has(String(s._id || "").toLowerCase()) &&
-          deletedLowerSet.has(String(s.mentorId || "").toLowerCase())
-      );
-      for (const stu of affectedStudents) {
-        await dbSetDoc("roster", stu._id, { mentorId: "" }, true, { onRetry: performBatchDelete });
-        await dbSetDoc("checklists", stu._id, { mentorId: "" }, true, { onRetry: performBatchDelete });
+      if (deletedMentorIds.length > 0) {
+        await cascadeDeleteReportsForMentors(deletedMentorIds);
+
+        // Unassign any remaining students who were assigned to a deleted mentor (also batched)
+        const affectedStudents = adminRosterStudents.filter(
+          (s) =>
+            !deletedLowerSet.has(String(s._id || "").toLowerCase()) &&
+            deletedLowerSet.has(String(s.mentorId || "").toLowerCase())
+        );
+        for (let start = 0; start < affectedStudents.length; start += DELETE_BATCH_SIZE) {
+          const chunk = affectedStudents.slice(start, start + DELETE_BATCH_SIZE);
+          const batch = writeBatch(db);
+          chunk.forEach((stu) => {
+            batch.set(doc(db, "roster", stu._id), { mentorId: "" }, { merge: true });
+            batch.set(doc(db, "checklists", stu._id), { mentorId: "" }, { merge: true });
+          });
+          await batch.commit();
+        }
       }
 
       selectedRosterIds.clear();
       await loadAdminDashboard();
       showToast(t("deleteSelectedSuccess", { count: ids.length }), "", "success");
-    } catch (_) {}
+    } catch (err) {
+      console.error("[BulkDelete] Failed:", err?.code, err?.message, err);
+      showToast(
+        t("syncErrorTitle"),
+        t("syncErrorWithCode", { code: err?.code || err?.message || "unknown" }),
+        "error"
+      );
+    } finally {
+      isBulkDeleteRunning = false;
+      if (labelEl) labelEl.textContent = origLabel;
+      if (btn) btn.disabled = selectedRosterIds.size === 0;
+    }
   };
 
   await performBatchDelete();
@@ -5450,14 +6474,13 @@ document.getElementById("btn-attention-arc")?.addEventListener("click", () => {
   isPendingArcReceiptExpanded = true;
   syncPendingArcReceiptAccordionUI();
   renderAdminArcFollowupSection();
-  const targetEl = document.getElementById("admin-arc-followup-box");
-  targetEl?.scrollIntoView({ behavior: "smooth" });
+  navigateToPortalSection("arc-followup", { scroll: true });
   showToast(t("toastArcStatusTitle"), t("toastArcStatusMsg"), "info");
 });
 
 document.getElementById("btn-attention-reports")?.addEventListener("click", () => {
   if (!FILES_ENABLED) return;
-  document.getElementById("admin-reports-box")?.scrollIntoView({ behavior: "smooth" });
+  navigateToPortalSection("reports", { scroll: true });
 });
 
 document.getElementById("btn-attention-unassigned")?.addEventListener("click", () => {
@@ -5465,21 +6488,34 @@ document.getElementById("btn-attention-unassigned")?.addEventListener("click", (
   selectedRosterIds.clear();
   setPeopleRosterExpanded(true);
   renderAdminAll();
-  document.getElementById("admin-people-card")?.scrollIntoView({ behavior: "smooth" });
+  navigateToPortalSection("people", { scroll: true });
 });
 
 // ---------- ADD PERSON MODAL (STUDENT OR MENTOR WITH DEPARTMENT) ----------
+function closeAddPersonModal({ syncHistory = true } = {}) {
+  if (
+    syncHistory &&
+    typeof navHistory !== "undefined" &&
+    navHistory.getState().modals?.some((m) => m.type === "add-person")
+  ) {
+    navHistory.dismissModal("add-person");
+    return;
+  }
+  const modal = document.getElementById("add-person-modal");
+  if (modal) modal.style.display = "none";
+}
+
 ["btn-open-add-person", "btn-open-add-person-top"].forEach((id) => {
   document.getElementById(id)?.addEventListener("click", () => {
     const modal = document.getElementById("add-person-modal");
     if (modal) modal.style.display = "flex";
+    if (typeof navHistory !== "undefined") navHistory.pushModal("add-person");
   });
 });
 
 ["add-person-modal-close", "add-person-cancel-btn"].forEach((id) => {
   document.getElementById(id)?.addEventListener("click", () => {
-    const modal = document.getElementById("add-person-modal");
-    if (modal) modal.style.display = "none";
+    closeAddPersonModal();
   });
 });
 
@@ -5496,6 +6532,7 @@ document.getElementById("add-person-form")?.addEventListener("submit", async (e)
   const role = document.getElementById("roster-role")?.value || "student";
   const userId = (document.getElementById("roster-id")?.value || "").trim().toLowerCase();
   const name = (document.getElementById("roster-name")?.value || "").trim();
+  const country = formatCountryLabel(document.getElementById("roster-country")?.value || "");
   const department = formatDepartmentLabel(document.getElementById("roster-department")?.value || "");
   const email = (document.getElementById("roster-email")?.value || "").trim();
   const phone = (document.getElementById("roster-phone")?.value || "").trim();
@@ -5522,24 +6559,28 @@ document.getElementById("add-person-form")?.addEventListener("submit", async (e)
           studentDept: department
         });
       }
-    } else if (stuDeptKey) {
-      // Auto-assign to least-loaded mentor in the same department if mentorId left blank
-      const matchingMentors = adminRosterMentors.filter(
-        (m) => normalizeDepartmentKey(m.department) === stuDeptKey
-      );
-      if (matchingMentors.length > 0) {
-        matchingMentors.sort((a, b) => {
-          const loadA = adminRosterStudents.filter(
-            (s) => String(s.mentorId || "").toLowerCase() === String(a._id).toLowerCase()
-          ).length;
-          const loadB = adminRosterStudents.filter(
-            (s) => String(s.mentorId || "").toLowerCase() === String(b._id).toLowerCase()
-          ).length;
-          if (loadA !== loadB) return loadA - loadB;
-          return String(a._id).localeCompare(String(b._id));
-        });
-        mentorId = String(matchingMentors[0]._id).toLowerCase();
-      }
+    } else if (country || stuDeptKey) {
+      // Auto-assign by Priority: 1. Country + Dept -> 2. Country -> 3. Dept fallback
+      const loadCountMap = new Map();
+      adminRosterMentors.forEach((m) => {
+        const mId = String(m._id || "").toLowerCase();
+        const currentLoad = adminRosterStudents.filter(
+          (s) => String(s.mentorId || "").toLowerCase() === mId
+        ).length;
+        loadCountMap.set(mId, currentLoad);
+      });
+      mentorId = pickBalancedMentorForStudent({
+        studentCountry: country,
+        studentDepartment: department,
+        mentors: adminRosterMentors.map((m) => ({
+          id: String(m._id || "").toLowerCase(),
+          name: m.name,
+          country: m.country,
+          department: m.department,
+          active: true
+        })),
+        loadCountMap
+      });
     }
   }
 
@@ -5547,6 +6588,7 @@ document.getElementById("add-person-form")?.addEventListener("submit", async (e)
   const record = {
     role,
     name,
+    country,
     department,
     email,
     phone: role === "mentor" ? phone : "",
@@ -5582,8 +6624,14 @@ document.getElementById("add-person-form")?.addEventListener("submit", async (e)
       }
 
       document.getElementById("add-person-form")?.reset();
-      const modal = document.getElementById("add-person-modal");
-      if (modal) modal.style.display = "none";
+      closeAddPersonModal();
+
+      // Automatically provision Firebase Auth account with deterministic `<id>@ks` password
+      try {
+        await invokeAdminAccountCallable("provisionAccounts", { ids: [userId] });
+      } catch (provErr) {
+        console.warn("[AddPerson] Auto-provision skipped:", provErr?.message || provErr);
+      }
 
       activePeopleTab = role === "mentor" ? "mentors" : "students";
       await loadAdminDashboard();
@@ -5640,12 +6688,12 @@ function syncImportRosterCardUI() {
   if (isMentors) {
     if (titleEl) titleEl.textContent = t("importMentorRosterTitle");
     if (subEl) subEl.textContent = t("importMentorRosterSub");
-    if (schemaHintEl) schemaHintEl.textContent = "mentor_id,name,department,phone";
+    if (schemaHintEl) schemaHintEl.textContent = "mentor_id,name,country,department,phone";
     if (templateLinkEl) templateLinkEl.textContent = t("downloadMentorCsvTemplate");
   } else {
     if (titleEl) titleEl.textContent = t("importRosterTitle");
     if (subEl) subEl.textContent = t("importRosterSub");
-    if (schemaHintEl) schemaHintEl.textContent = "student_id,name,department,mentor_id";
+    if (schemaHintEl) schemaHintEl.textContent = "student_id,name,country,department,mentor_id";
     if (templateLinkEl) templateLinkEl.textContent = t("downloadCsvTemplate");
   }
 }
@@ -5658,17 +6706,17 @@ function setImportRosterRole(role) {
 function getCsvTemplateForRole(role = activeImportRole) {
   if (role === "mentors") {
     return [
-      "mentor_id,name,department,phone",
-      "m01,Test Mentor One,Global Business,01012345678",
-      "m02,Test Mentor Two,Computer Science,01023456789",
-      "m03,Test Mentor Three,Media & Communication,01034567890"
+      "mentor_id,name,country,department,phone",
+      "m01,Test Mentor One,India,Global Business,01012345678",
+      "m02,Test Mentor Two,Bangladesh,Computer Science,01023456789",
+      "m03,Test Mentor Three,Pakistan,Media & Communication,01034567890"
     ].join("\n");
   }
   return [
-    "student_id,name,department,mentor_id",
-    "a2024691204,Test Student One,Global Business,",
-    "a2024691205,Test Student Two,Computer Science,",
-    "a2024691206,Test Student Three,Media & Communication,"
+    "student_id,name,country,department,mentor_id",
+    "a2024691204,Test Student One,India,Global Business,",
+    "a2024691205,Test Student Two,Bangladesh,Computer Science,",
+    "a2024691206,Test Student Three,Sri Lanka,Media & Communication,"
   ].join("\n");
 }
 
@@ -5742,16 +6790,25 @@ function openCsvImportFeedbackModal(summary) {
   pendingCsvProvisionIds = importedIds;
   const promptEl = document.getElementById("csv-feedback-provision-prompt");
   const provisionBtn = document.getElementById("btn-csv-provision-accounts");
-  const showPrompt = importedIds.length > 0;
+  const showPrompt = importedIds.length > 0 && !summary.autoProvisioned;
   if (promptEl) promptEl.style.display = showPrompt ? "block" : "none";
   if (provisionBtn) provisionBtn.style.display = showPrompt ? "inline-flex" : "none";
   if (modalEl) {
     modalEl.style.display = "flex";
+    if (typeof navHistory !== "undefined") navHistory.pushModal("csv-feedback");
   }
 }
 
-function closeCsvImportFeedbackModal() {
+function closeCsvImportFeedbackModal({ syncHistory = true } = {}) {
   pendingCsvProvisionIds = [];
+  if (
+    syncHistory &&
+    typeof navHistory !== "undefined" &&
+    navHistory.getState().modals?.some((m) => m.type === "csv-feedback")
+  ) {
+    navHistory.dismissModal("csv-feedback");
+    return;
+  }
   const modalEl = document.getElementById("csv-import-feedback-modal");
   if (modalEl) modalEl.style.display = "none";
 }
@@ -5831,6 +6888,7 @@ async function importRosterCsvText(text, options = {}) {
   const isHeaderRow =
     firstRowLower.includes("student_id") ||
     firstRowLower.includes("mentor_id") ||
+    firstRowLower.includes("country") ||
     firstRowLower.includes("phone") ||
     firstRowLower.includes("department") ||
     firstRowLower.includes("id") ||
@@ -5881,17 +6939,19 @@ async function importRosterCsvText(text, options = {}) {
     const cols = parseCsvRow(lines[i]);
     if (cols.length < 2) continue;
 
-    // Case 1: Header-Detected Mentor CSV (`mentor_id,name,department,phone`)
+    // Case 1: Header-Detected Mentor CSV (`mentor_id,name,country,department,phone` or legacy without country)
     if (isMentorCsvHeader) {
       const idIdx = headerMap.mentor_id ?? headerMap.id ?? 0;
       const nameIdx = headerMap.name ?? 1;
-      const deptIdx = headerMap.department ?? headerMap.dept ?? 2;
-      const phoneIdx = headerMap.phone ?? 3;
+      const countryIdx = headerMap.country;
+      const deptIdx = headerMap.department ?? headerMap.dept ?? (countryIdx !== undefined ? 3 : 2);
+      const phoneIdx = headerMap.phone ?? (countryIdx !== undefined ? 4 : 3);
       const emailIdx = headerMap.email;
 
       const id = (cols[idIdx] || "").trim().toLowerCase();
       if (!id) continue;
       const name = (cols[nameIdx] || id).trim();
+      const country = countryIdx !== undefined ? formatCountryLabel(cols[countryIdx] || "") : "";
       const department = deptIdx !== undefined ? formatDepartmentLabel(cols[deptIdx] || "") : "";
       const phone = (cols[phoneIdx] || "").trim();
       const email = emailIdx !== undefined ? (cols[emailIdx] || "").trim() : "";
@@ -5903,11 +6963,11 @@ async function importRosterCsvText(text, options = {}) {
         continue;
       }
 
-      pushMentorRow({ id, name, email, department, phone });
+      pushMentorRow({ id, name, email, country, department, phone });
       continue;
     }
 
-    // Case 2: Header-Detected Student CSV (`student_id,name,department,mentor_id` or `student_id,name,email,department,mentor_id`)
+    // Case 2: Header-Detected Student CSV (`student_id,name,country,department,mentor_id` or legacy without country)
     if (isStudentCsvHeader) {
       const roleColIdx = headerMap.role;
       const rowRole =
@@ -5917,6 +6977,7 @@ async function importRosterCsvText(text, options = {}) {
       const idIdx = headerMap.student_id ?? headerMap.id ?? 0;
       const nameIdx = headerMap.name ?? 1;
       const emailIdx = headerMap.email;
+      const countryIdx = headerMap.country;
       const deptIdx = headerMap.department ?? headerMap.dept;
       const mentorIdx = headerMap.mentor_id ?? headerMap.mentorid ?? headerMap.mentorid_or_phone;
       const phoneIdx = headerMap.phone;
@@ -5925,6 +6986,7 @@ async function importRosterCsvText(text, options = {}) {
       if (!id) continue;
       const name = (cols[nameIdx] || id).trim();
       const email = emailIdx !== undefined ? (cols[emailIdx] || "").trim() : "";
+      const country = countryIdx !== undefined ? formatCountryLabel(cols[countryIdx] || "") : "";
       const department = deptIdx !== undefined ? formatDepartmentLabel(cols[deptIdx] || "") : "";
 
       if (rowRole === "mentor") {
@@ -5935,10 +6997,10 @@ async function importRosterCsvText(text, options = {}) {
           );
           continue;
         }
-        pushMentorRow({ id, name, email, department, phone });
+        pushMentorRow({ id, name, email, country, department, phone });
       } else {
         const requestedMentorId = mentorIdx !== undefined ? (cols[mentorIdx] || "").trim().toLowerCase() : "";
-        pushStudentRow({ id, name, email, department, requestedMentorId });
+        pushStudentRow({ id, name, email, country, department, requestedMentorId });
       }
       continue;
     }
@@ -5974,27 +7036,40 @@ async function importRosterCsvText(text, options = {}) {
     const id = (cols[0] || "").trim().toLowerCase();
     if (!id) continue;
     const name = cols[1] || id;
-    if (activeImportRole === "mentors" && cols.length >= 4 && isValidMentorPhone(cols[3])) {
+    if (activeImportRole === "mentors" && cols.length >= 5 && isValidMentorPhone(cols[4])) {
       pushMentorRow({
         id,
         name,
         email: "",
+        country: formatCountryLabel(cols[2] || ""),
+        department: formatDepartmentLabel(cols[3] || ""),
+        phone: cols[4].trim()
+      });
+    } else if (activeImportRole === "mentors" && cols.length >= 4 && isValidMentorPhone(cols[3])) {
+      pushMentorRow({
+        id,
+        name,
+        email: "",
+        country: "",
         department: formatDepartmentLabel(cols[2] || ""),
         phone: cols[3].trim()
       });
     } else if (cols.length >= 5) {
+      const parsedStu = parseStudentCsvColumns(cols);
       pushStudentRow({
-        id,
-        name,
-        email: cols[2] || "",
-        department: formatDepartmentLabel(cols[3] || ""),
-        requestedMentorId: (cols[4] || "").trim().toLowerCase()
+        id: parsedStu.id.toLowerCase(),
+        name: parsedStu.name || id,
+        email: "",
+        country: parsedStu.country,
+        department: formatDepartmentLabel(parsedStu.department),
+        requestedMentorId: parsedStu.mentorId.toLowerCase()
       });
     } else if (cols.length >= 4) {
       pushStudentRow({
         id,
         name,
         email: "",
+        country: "",
         department: formatDepartmentLabel(cols[2] || ""),
         requestedMentorId: (cols[3] || "").trim().toLowerCase()
       });
@@ -6003,6 +7078,7 @@ async function importRosterCsvText(text, options = {}) {
         id,
         name,
         email: "",
+        country: "",
         department: "",
         requestedMentorId: (cols[2] || "").trim().toLowerCase()
       });
@@ -6024,6 +7100,7 @@ async function importRosterCsvText(text, options = {}) {
     const nowIso = new Date().toISOString();
 
     chunk.forEach((m) => {
+      const countryLabel = formatCountryLabel(m.country);
       const deptLabel = formatDepartmentLabel(m.department);
       const deptKey = normalizeDepartmentKey(deptLabel);
       if (deptKey) {
@@ -6041,6 +7118,7 @@ async function importRosterCsvText(text, options = {}) {
         role: "mentor",
         name: m.name || m.id,
         email: m.email || "",
+        country: countryLabel,
         department: deptLabel,
         phone: m.phone || "",
         mentorId: "",
@@ -6065,8 +7143,8 @@ async function importRosterCsvText(text, options = {}) {
     existingChecklists.map((c) => String(c?._id || "").trim().toLowerCase()).filter(Boolean)
   );
   const mentorMap = new Map();
-  const deptPools = new Map(); // deptKey -> Array<mentorObj>
-  const rrPointers = new Map(); // deptKey -> round-robin index
+  const activeMentorsList = [];
+  const mentorLoadCountMap = new Map();
 
   currentRoster
     .filter((r) => r && r.role === "mentor" && r._id)
@@ -6074,33 +7152,43 @@ async function importRosterCsvText(text, options = {}) {
     .forEach((m) => {
       const mKey = String(m._id).toLowerCase();
       mentorMap.set(mKey, m);
-      const dKey = normalizeDepartmentKey(m.department);
-      if (dKey) {
-        if (!deptPools.has(dKey)) {
-          deptPools.set(dKey, []);
-          rrPointers.set(dKey, 0);
-        }
-        deptPools.get(dKey).push(m);
+      activeMentorsList.push({
+        id: mKey,
+        name: m.name || m._id,
+        country: m.country || "",
+        department: m.department || "",
+        active: true
+      });
+      mentorLoadCountMap.set(mKey, 0);
+    });
+
+  // Seed mentor load map with existing students so batch auto-assignment balances evenly
+  currentRoster
+    .filter((r) => r && r.role === "student" && r.mentorId)
+    .forEach((s) => {
+      const mKey = String(s.mentorId).toLowerCase();
+      if (mentorLoadCountMap.has(mKey)) {
+        mentorLoadCountMap.set(mKey, mentorLoadCountMap.get(mKey) + 1);
       }
     });
 
-  // Helper: pick next mentor in department using balanced Round-Robin distribution
-  const pickRoundRobinMentorForDept = (deptKey) => {
-    const pool = deptKey ? deptPools.get(deptKey) : null;
-    if (!pool || pool.length === 0) return "";
-    const idx = rrPointers.get(deptKey) || 0;
-    const chosen = pool[idx % pool.length];
-    rrPointers.set(deptKey, idx + 1);
-    return String(chosen._id).toLowerCase();
-  };
+  const pickPriorityMentor = (countryLabel, deptLabel) =>
+    pickBalancedMentorForStudent({
+      studentCountry: countryLabel,
+      studentDepartment: deptLabel,
+      mentors: activeMentorsList,
+      loadCountMap: mentorLoadCountMap
+    });
 
-  // Pass 2: Allocate mentors and persist students in Firestore writeBatch chunks (200 students = 400 ops < 500 cap)
+  // Pass 2: Allocate mentors (Priority 1: Country + Dept -> 2: Country -> 3: Dept fallback) and persist students
   let importedStudents = 0;
   let autoAssignedCount = 0;
   let explicitValidAssignedCount = 0;
   let unassignedFallbackCount = 0;
 
   const preparedStudents = parsedStudents.map((stu) => {
+    const countryLabel = formatCountryLabel(stu.country);
+    const countryKey = normalizeCountryKey(countryLabel);
     const deptLabel = formatDepartmentLabel(stu.department);
     const deptKey = normalizeDepartmentKey(deptLabel);
     const deptDisplay = deptLabel || t("unspecifiedDepartment");
@@ -6123,16 +7211,17 @@ async function importRosterCsvText(text, options = {}) {
             mentor: reqMentorClean
           })
         );
-        // Attempt department auto-match fallback; if no mentor in department, leave Unassigned
-        finalMentorId = pickRoundRobinMentorForDept(deptKey);
+        finalMentorId = pickPriorityMentor(countryLabel, deptLabel);
         if (finalMentorId) autoAssignedCount++;
         else unassignedFallbackCount++;
       } else {
+        const mentorCountryKey = normalizeCountryKey(targetMentor.country);
         const mentorDeptLabel = formatDepartmentLabel(targetMentor.department);
         const mentorDeptKey = normalizeDepartmentKey(mentorDeptLabel);
+        const sameCountry = Boolean(countryKey && mentorCountryKey && countryKey === mentorCountryKey);
 
-        // Validate that specified mentor belongs to the student's department
-        if (deptKey && mentorDeptKey && deptKey !== mentorDeptKey) {
+        // Allow same-country mentor even across departments; warn only if neither country nor dept matches
+        if (!sameCountry && deptKey && mentorDeptKey && deptKey !== mentorDeptKey) {
           departmentMismatchWarnings.push(
             t("errDeptMismatchCsv", {
               name: stu.name,
@@ -6143,22 +7232,21 @@ async function importRosterCsvText(text, options = {}) {
               mentorDept: mentorDeptLabel
             })
           );
-          // Do not assign a mismatched-department mentor; auto-assign within student's department or fallback to Unassigned
-          finalMentorId = pickRoundRobinMentorForDept(deptKey);
+          finalMentorId = pickPriorityMentor(countryLabel, deptLabel);
           if (finalMentorId) autoAssignedCount++;
           else unassignedFallbackCount++;
         } else {
           finalMentorId = String(targetMentor._id).toLowerCase();
+          mentorLoadCountMap.set(finalMentorId, (mentorLoadCountMap.get(finalMentorId) || 0) + 1);
           explicitValidAssignedCount++;
         }
       }
     } else {
-      // Blank mentor_id -> Automated Department-Matching Round-Robin Allocation
-      finalMentorId = pickRoundRobinMentorForDept(deptKey);
+      // Blank mentor_id -> Priority 1 (Country + Dept) -> Priority 2 (Country) -> Priority 3 (Dept fallback)
+      finalMentorId = pickPriorityMentor(countryLabel, deptLabel);
       if (finalMentorId) {
         autoAssignedCount++;
       } else {
-        // Fallback / Unassigned: student's department has no registered mentors
         unassignedFallbackCount++;
       }
     }
@@ -6169,7 +7257,7 @@ async function importRosterCsvText(text, options = {}) {
       departmentBreakdown[deptDisplay].unassigned++;
     }
 
-    return { stu, deptLabel, finalMentorId };
+    return { stu, countryLabel, deptLabel, finalMentorId };
   });
 
   const STUDENT_BATCH_SIZE = 200; // 200 * 2 docs = 400 writes (safely below Firestore's 500-op batch limit)
@@ -6178,11 +7266,12 @@ async function importRosterCsvText(text, options = {}) {
     const batch = writeBatch(db);
     const nowIso = new Date().toISOString();
 
-    chunk.forEach(({ stu, deptLabel, finalMentorId }) => {
+    chunk.forEach(({ stu, countryLabel, deptLabel, finalMentorId }) => {
       const rosterPayload = {
         role: "student",
         name: stu.name || stu.id,
         email: stu.email || "",
+        country: countryLabel,
         department: deptLabel,
         phone: "",
         mentorId: finalMentorId,
@@ -6243,11 +7332,23 @@ async function importRosterCsvText(text, options = {}) {
     )
   );
 
+  // Automatically provision Firebase Auth accounts with `<id>@ks` for newly imported people
+  let autoProvisioned = false;
+  if (importedIds.length > 0 && currentRole === "admin") {
+    try {
+      await invokeAdminAccountCallable("provisionAccounts", { ids: importedIds });
+      autoProvisioned = true;
+    } catch (provErr) {
+      console.warn("[CSV Import] Auto-provision skipped:", provErr?.message || provErr);
+    }
+  }
+
   const summary = {
     detectedRole,
     importedStudents,
     importedMentors,
     importedIds,
+    autoProvisioned,
     mentorDepartmentsCount,
     autoAssignedCount,
     explicitValidAssignedCount,
@@ -6396,6 +7497,7 @@ document.getElementById("btn-export-csv")?.addEventListener("click", () => {
       "ID",
       "Name",
       "Email",
+      "Country",
       "Department",
       "MentorID_or_Phone",
       "CompletedTasks",
@@ -6410,6 +7512,7 @@ document.getElementById("btn-export-csv")?.addEventListener("click", () => {
       m._id,
       m.name || m._id,
       m.email || "",
+      formatCountryLabel(m.country),
       m.department || "",
       m.phone || "",
       "-",
@@ -6429,6 +7532,7 @@ document.getElementById("btn-export-csv")?.addEventListener("click", () => {
       s._id,
       s.name || s._id,
       s.email || "",
+      formatCountryLabel(s.country),
       s.department || "",
       exportedMentorId,
       `${doneCount}/${CORE_TASKS.length}`,
@@ -6456,15 +7560,6 @@ function buildUnifiedMentorDirectory() {
       name: m.name || m._id
     };
   });
-  adminReportsList.forEach((r) => {
-    const key = String(r.mentorId || "").toLowerCase();
-    if (key && !mentorDirectoryMap[key]) {
-      mentorDirectoryMap[key] = {
-        id: r.mentorId,
-        name: r.mentorName || r.mentorId
-      };
-    }
-  });
   return Object.values(mentorDirectoryMap).sort((a, b) => String(a.name).localeCompare(String(b.name)));
 }
 
@@ -6483,8 +7578,9 @@ function renderAdminMonthlyReports() {
   const breadcrumbEl = document.getElementById("admin-reports-breadcrumb-bar");
   const listEl = document.getElementById("admin-monthly-reports-list");
 
-  const totalSessionsAcrossAll = adminReportsList.reduce((s, r) => s + getReportSessionCount(r), 0);
-  const totalFilesAcrossAll = adminReportsList.reduce(
+  const activeReports = filterActiveMentorReports(adminReportsList, adminRosterMentors);
+  const totalSessionsAcrossAll = activeReports.reduce((s, r) => s + getReportSessionCount(r), 0);
+  const totalFilesAcrossAll = activeReports.reduce(
     (s, r) => s + (Array.isArray(r.files) ? r.files.length : 0),
     0
   );
@@ -6504,7 +7600,7 @@ function renderAdminMonthlyReports() {
   }
 
   const allMentors = buildUnifiedMentorDirectory();
-  const availableYears = getAvailableAcademicYears(adminReportsList);
+  const availableYears = getAvailableAcademicYears(activeReports);
   if (!availableYears.includes(adminSelectedAcademicYear)) {
     availableYears.push(adminSelectedAcademicYear);
     availableYears.sort((a, b) => a - b);
@@ -6520,7 +7616,7 @@ function renderAdminMonthlyReports() {
   const selectedMonths = getActiveCheckedMonthsForSemester(
     adminSelectedSemester,
     adminSelectedAcademicYear,
-    adminReportsList
+    activeReports
   );
   const selectedMonthsSet = new Set(selectedMonths);
 
@@ -6528,11 +7624,11 @@ function renderAdminMonthlyReports() {
     adminSelectedReportMonth = null;
   }
 
-  // Count stored PDFs per semester for the active academic year
-  const fallFilesCount = adminReportsList
+  // Count stored PDFs per semester for the active academic year (excluding orphaned reports)
+  const fallFilesCount = activeReports
     .filter((r) => fallMonthsForYear.includes(r.month))
     .reduce((sum, r) => sum + getReportSessionCount(r), 0);
-  const springFilesCount = adminReportsList
+  const springFilesCount = activeReports
     .filter((r) => springMonthsForYear.includes(r.month))
     .reduce((sum, r) => sum + getReportSessionCount(r), 0);
 
@@ -6616,7 +7712,7 @@ function renderAdminMonthlyReports() {
         .map((mk) => {
           const isChecked = selectedMonthsSet.has(mk);
           const calName = getCalendarMonthName(mk);
-          const monthPdfCount = adminReportsList
+          const monthPdfCount = activeReports
             .filter((r) => r.month === mk)
             .reduce((sum, r) => sum + getReportSessionCount(r), 0);
 
@@ -6757,7 +7853,7 @@ function renderAdminMonthlyReports() {
             let totalMonthFiles = 0;
 
             allMentors.forEach((m) => {
-              const agg = getMentorMonthAggregatedData(m.id, mKey, adminReportsList);
+              const agg = getMentorMonthAggregatedData(m.id, mKey, activeReports);
               if (agg.filesCount > 0) mentorsWithAnyFiles += 1;
               if (agg.filesCount >= MONTH_MAX_SESSIONS) mentorsCompletedMonth += 1;
               totalMonthFiles += agg.filesCount;
@@ -6815,7 +7911,19 @@ function renderAdminMonthlyReports() {
 
     listEl.querySelectorAll("[data-open-month]").forEach((card) => {
       card.addEventListener("click", () => {
-        adminSelectedReportMonth = card.getAttribute("data-open-month");
+        const mk = card.getAttribute("data-open-month");
+        adminSelectedReportMonth = mk;
+        if (typeof navHistory !== "undefined") {
+          navHistory.push({
+            section: "reports",
+            reportMonth: mk || null,
+            drawerOpen: false,
+            chatOpen: false,
+            chatThreadOpen: false,
+            modals: []
+          });
+          syncActiveSectionTabHighlight("reports");
+        }
         renderAdminMonthlyReports();
         if (activePeopleTab === "mentors") {
           renderDetailedRosterTable();
@@ -6834,7 +7942,7 @@ function renderAdminMonthlyReports() {
   // Pre-compute localized monthly status across all mentors in this active month
   const allMentorMonthRecords = allMentors.map((m) => ({
     mentor: m,
-    monthAgg: getMentorMonthAggregatedData(m.id, activeMonth, adminReportsList)
+    monthAgg: getMentorMonthAggregatedData(m.id, activeMonth, activeReports)
   }));
   const pendingMentorsInMonth = allMentorMonthRecords.filter(
     ({ monthAgg }) => monthAgg.filesCount < MONTH_MAX_SESSIONS
@@ -6850,7 +7958,7 @@ function renderAdminMonthlyReports() {
     const activeMonthPillsHtml = selectedMonths
       .map((mk) => {
         const isCurrent = mk === activeMonth;
-        const mFiles = adminReportsList
+        const mFiles = activeReports
           .filter((r) => r.month === mk)
           .reduce((sum, r) => sum + getReportSessionCount(r), 0);
         return `
@@ -6893,6 +8001,10 @@ function renderAdminMonthlyReports() {
     `;
 
     document.getElementById("btn-back-to-month-folders")?.addEventListener("click", () => {
+      if (typeof navHistory !== "undefined" && navHistory.getState().reportMonth) {
+        navHistory.dismissReportMonth();
+        return;
+      }
       adminSelectedReportMonth = null;
       renderAdminMonthlyReports();
       if (activePeopleTab === "mentors") {
@@ -6902,7 +8014,15 @@ function renderAdminMonthlyReports() {
 
     breadcrumbEl.querySelectorAll("[data-switch-month]").forEach((tab) => {
       tab.addEventListener("click", () => {
-        adminSelectedReportMonth = tab.getAttribute("data-switch-month");
+        const nextMonth = tab.getAttribute("data-switch-month");
+        adminSelectedReportMonth = nextMonth;
+        if (typeof navHistory !== "undefined") {
+          navHistory.replace((state) => ({
+            ...state,
+            section: "reports",
+            reportMonth: nextMonth || null
+          }));
+        }
         renderAdminMonthlyReports();
         if (activePeopleTab === "mentors") {
           renderDetailedRosterTable();
@@ -7243,7 +8363,10 @@ async function dispatchWarningToUnsubmittedMentors(monthKey) {
         max: MONTH_MAX_SESSIONS
       });
     }
-    if (confirmModal) confirmModal.style.display = "flex";
+    if (confirmModal) {
+      confirmModal.style.display = "flex";
+      if (typeof navHistory !== "undefined") navHistory.pushModal("arc-warning-confirm");
+    }
   } catch (err) {
     if (!err?._syncToastShown) {
       showToast(
@@ -7297,9 +8420,12 @@ document.getElementById("btn-export-mentor-pdfs")?.addEventListener("click", asy
   const downloadableFiles = [];
   for (const item of candidates) {
     try {
-      const url = await resolveFileObjectUrl(item.fileEntry, "application/pdf");
-      if (url) {
-        downloadableFiles.push({ url, downloadName: item.downloadName });
+      const payload = await resolveFilePayload(item.fileEntry, "application/pdf");
+      if (payload && (payload.blob || payload.url)) {
+        downloadableFiles.push({
+          payload,
+          downloadName: normalizeDownloadFileName(item.downloadName, "report.pdf", "application/pdf")
+        });
       }
     } catch (err) {
       console.warn(`[Storage] Export PDF failed for ${item.downloadName}:`, err?.code, err?.message);
@@ -7313,7 +8439,10 @@ document.getElementById("btn-export-mentor-pdfs")?.addEventListener("click", asy
 
   downloadableFiles.forEach((item, index) => {
     setTimeout(() => {
-      triggerDownloadFromUrl(item.url, item.downloadName);
+      void downloadResolvedPayload(item.payload, item.downloadName, {
+        blobRegistry: activeBlobUrls,
+        preferShare: false
+      });
     }, index * 180);
   });
 
@@ -7334,7 +8463,7 @@ document.getElementById("btn-export-mentor-pdfs")?.addEventListener("click", asy
 // ===========================================================================
 // SESSION & FILE VIEW (DRILL-DOWN MODAL PER MENTOR & ACTIVE MONTH)
 // ===========================================================================
-async function openMentorMonthSubmissionModal(mentorId, monthKey) {
+async function openMentorMonthSubmissionModal(mentorId, monthKey, { historyMode = "push" } = {}) {
   if (!FILES_ENABLED) return;
   const modal = document.getElementById("report-detail-modal");
   const titleEl = document.getElementById("report-detail-title");
@@ -7532,9 +8661,6 @@ async function openMentorMonthSubmissionModal(mentorId, monthKey) {
       ${slotsHtml}
     </div>
 
-    <!-- Inline Embedded PDF Viewer Container (Opens on "View PDF") -->
-    <div id="report-inline-pdf-viewer" style="display: none;"></div>
-
     ${
       agg.notesText
         ? `<div style="margin-bottom: 12px;">
@@ -7582,8 +8708,29 @@ async function openMentorMonthSubmissionModal(mentorId, monthKey) {
   `;
 
   modal.style.display = "flex";
+  if (historyMode === "push" && typeof navHistory !== "undefined") {
+    navHistory.pushModal("report-detail", { mentorId: mentorObj.id, monthKey });
+  } else if (historyMode === "replace" && typeof navHistory !== "undefined") {
+    navHistory.replace((state) => {
+      const hasDetail = state.modals?.some((m) => m.type === "report-detail");
+      const nextModals = hasDetail
+        ? state.modals.map((m) =>
+            m.type === "report-detail" ? { type: "report-detail", meta: { mentorId: mentorObj.id, monthKey } } : m
+          )
+        : [...(state.modals || []), { type: "report-detail", meta: { mentorId: mentorObj.id, monthKey } }];
+      return { ...state, modals: nextModals };
+    });
+  }
 
-  // Switch between months for this same mentor inside the modal
+  // Quietly pre-warm PDF payloads for uploaded slots so subsequent Download taps stay synchronous on iOS/PWA
+  [0, 1].forEach((slotIdx) => {
+    const f = agg.files[slotIdx];
+    if (f?.storagePath) {
+      void resolveFilePayload(f, "application/pdf").catch(() => {});
+    }
+  });
+
+  // Switch between months for this same mentor inside the modal (replace history entry rather than stacking tabs)
   body.querySelectorAll("[data-modal-switch-month]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const nextMonth = btn.getAttribute("data-modal-switch-month");
@@ -7592,73 +8739,27 @@ async function openMentorMonthSubmissionModal(mentorId, monthKey) {
       adminSelectedAcademicYear = nextInferred.year;
       adminSelectedReportMonth = nextMonth;
       renderAdminMonthlyReports();
-      openMentorMonthSubmissionModal(mentorObj.id, nextMonth);
+      openMentorMonthSubmissionModal(mentorObj.id, nextMonth, { historyMode: "replace" });
     });
   });
 
-  // View PDF handler (Resolves Storage or legacy dataUrl via Blob URL + inline iframe)
+  // View PDF handler -> Full-screen in-app PDF.js Viewer Modal (mobile PWA + desktop compatible)
   body.querySelectorAll("[data-preview-slot]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const idx = Number(btn.getAttribute("data-preview-slot"));
       const fileEntry = agg.files[idx];
       if (!hasStoredFile(fileEntry)) return;
 
-      const viewerContainer = document.getElementById("report-inline-pdf-viewer");
-      if (viewerContainer) {
-        viewerContainer.style.display = "block";
-        viewerContainer.innerHTML = `
-          <div style="padding: 16px; text-align: center; color: #64748b; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
-            ${escapeHtml(t("loadingDocumentPreview"))}
-          </div>
-        `;
-      }
-
-      try {
-        const blobUrl = await resolveFileObjectUrl(fileEntry, "application/pdf");
-        if (!blobUrl) {
-          showToast(t("syncErrorTitle"), t("noStoragePdfToView"), "error");
-          if (viewerContainer) viewerContainer.style.display = "none";
-          return;
-        }
-        if (viewerContainer) {
-          viewerContainer.style.display = "block";
-          viewerContainer.innerHTML = `
-            <div class="inline-pdf-preview-box">
-              <div class="inline-pdf-preview-header">
-                <span>📄 ${escapeHtml(
-                  t("sessionFileLabel", { num: idx + 1, name: fileEntry.name })
-                )}</span>
-                <div style="display: flex; align-items: center; gap: 8px;">
-                  <a href="${escapeHtml(blobUrl)}" target="_blank" rel="noopener" class="btn-table-action" style="padding: 3px 10px; font-size: 11.5px; text-decoration: none; background: #fff; color: #0f172a;">${escapeHtml(
-                    t("btnOpenFullTab")
-                  )}</a>
-                  <button type="button" id="btn-close-inline-pdf" class="btn-table-action" style="padding: 3px 8px; font-size: 11.5px; background: #334155; color: #fff; border-color: #475569;">${escapeHtml(
-                    t("btnHidePreview")
-                  )}</button>
-                </div>
-              </div>
-              <iframe src="${escapeHtml(blobUrl)}" style="width: 100%; height: 420px; border: none; background: #fff;" title="${escapeHtml(
-                t("sessionPdfPreviewTitle")
-              )}"></iframe>
-            </div>
-          `;
-          viewerContainer.scrollIntoView({ behavior: "smooth", block: "nearest" });
-          document.getElementById("btn-close-inline-pdf")?.addEventListener("click", () => {
-            viewerContainer.style.display = "none";
-            viewerContainer.innerHTML = "";
-          });
-        } else {
-          window.open(blobUrl, "_blank", "noopener");
-        }
-      } catch (err) {
-        console.error("[Storage] Admin report PDF preview failed:", err?.code, err?.message, err);
-        if (viewerContainer) viewerContainer.style.display = "none";
-        showToast(
-          t("syncErrorTitle"),
-          t("filePreviewLoadFailed", { code: err?.code || err?.message || "unknown" }),
-          "error"
-        );
-      }
+      const fileName = normalizeDownloadFileName(
+        `Session_${idx + 1}_${fileEntry.name || fileEntry.fileName || "report.pdf"}`,
+        "report.pdf",
+        "application/pdf"
+      );
+      await openPdfViewerModal({
+        fileEntry,
+        fileName,
+        title: t("sessionFileLabel", { num: idx + 1, name: fileEntry.name || fileEntry.fileName || fileName })
+      });
     });
   });
 
@@ -7667,30 +8768,21 @@ async function openMentorMonthSubmissionModal(mentorId, monthKey) {
       const idx = Number(btn.getAttribute("data-download-slot"));
       const fileEntry = agg.files[idx];
       if (!hasStoredFile(fileEntry)) return;
-      try {
-        const fileUrl = await resolveFileObjectUrl(fileEntry, "application/pdf");
-        if (!fileUrl) {
-          showToast(t("syncErrorTitle"), t("noStoragePdfToView"), "error");
-          return;
-        }
-        triggerDownloadFromUrl(fileUrl, `Session_${idx + 1}_${fileEntry.name || "report.pdf"}`);
-      } catch (err) {
-        console.error("[Storage] Admin report PDF download failed:", err?.code, err?.message, err);
-        showToast(
-          t("syncErrorTitle"),
-          t("filePreviewLoadFailed", { code: err?.code || err?.message || "unknown" }),
-          "error"
-        );
-      }
+      const downloadName = normalizeDownloadFileName(
+        `Session_${idx + 1}_${fileEntry.name || fileEntry.fileName || "report.pdf"}`,
+        "report.pdf",
+        "application/pdf"
+      );
+      await downloadFileEntry(fileEntry, downloadName);
     });
   });
 
   document.getElementById("btn-close-report-detail")?.addEventListener("click", () => {
-    modal.style.display = "none";
+    closeReportDetailModal();
   });
   document.getElementById("btn-chat-report-mentor")?.addEventListener("click", () => {
     modal.style.display = "none";
-    openChatModal(mentorObj.id, mentorObj.name, t("mentorRoleLabelShort"));
+    openChatModal(mentorObj.id, mentorObj.name, t("mentorRoleLabelShort"), { historyMode: "replace" });
   });
   document.getElementById("btn-approve-report")?.addEventListener("click", async () => {
     const remarks = (document.getElementById("admin-report-remarks-input")?.value || "").trim();
@@ -7712,7 +8804,7 @@ async function openMentorMonthSubmissionModal(mentorId, monthKey) {
           );
         }
         await loadAdminDashboard();
-        await openMentorMonthSubmissionModal(mentorObj.id, monthKey);
+        await openMentorMonthSubmissionModal(mentorObj.id, monthKey, { historyMode: "replace" });
         showToast(
           t("toastMonthSubmissionReviewedTitle"),
           t("toastMonthSubmissionReviewedMsg", {
@@ -7727,13 +8819,24 @@ async function openMentorMonthSubmissionModal(mentorId, monthKey) {
   });
 }
 
-document.getElementById("report-detail-close")?.addEventListener("click", () => {
+function closeReportDetailModal({ syncHistory = true } = {}) {
   const modal = document.getElementById("report-detail-modal");
+  if (
+    syncHistory &&
+    typeof navHistory !== "undefined" &&
+    navHistory.getState().modals?.some((m) => m.type === "report-detail")
+  ) {
+    navHistory.dismissModal("report-detail");
+    return;
+  }
   if (modal) modal.style.display = "none";
+}
+
+document.getElementById("report-detail-close")?.addEventListener("click", () => {
+  closeReportDetailModal();
 });
 document.getElementById("report-detail-close-btn")?.addEventListener("click", () => {
-  const modal = document.getElementById("report-detail-modal");
-  if (modal) modal.style.display = "none";
+  closeReportDetailModal();
 });
 
 // ---------- ADMIN DYNAMIC PORTAL & ARC DEADLINE SETTINGS PANEL ----------
@@ -7804,6 +8907,10 @@ function renderAdminSettingsPanel() {
 }
 
 document.getElementById("btn-close-admin-settings")?.addEventListener("click", () => {
+  if (typeof navHistory !== "undefined" && navHistory.getState().section === "settings") {
+    navHistory.dismissSection("settings");
+    return;
+  }
   isAdminSettingsOpen = false;
   syncAdminSettingsVisibility(false);
 });
@@ -8095,7 +9202,16 @@ async function renderAnnouncementsForStudentAndMentor() {
 // 9. DOCUMENT PROOF PREVIEW & VERIFICATION MODAL
 let docModalLoadSeq = 0;
 
-async function openDocumentModal({ studentId, studentName, taskId, docInfo, viewerRole }) {
+function closeDocModal({ syncHistory = true } = {}) {
+  const modal = document.getElementById("doc-modal");
+  if (syncHistory && typeof navHistory !== "undefined" && navHistory.getState().modals?.some((m) => m.type === "doc-modal")) {
+    navHistory.dismissModal("doc-modal");
+    return;
+  }
+  if (modal) modal.style.display = "none";
+}
+
+async function openDocumentModal({ studentId, studentName, taskId, docInfo, viewerRole, historyMode = "push" }) {
   if (!FILES_ENABLED) return;
   const modal = document.getElementById("doc-modal");
   const studentEl = document.getElementById("doc-modal-student");
@@ -8122,48 +9238,59 @@ async function openDocumentModal({ studentId, studentName, taskId, docInfo, view
       st === "approved" ? t("statusApproved") : st === "rejected" ? t("statusRejected") : t("statusPending");
   }
 
-  const isPdf =
-    String(docInfo?.contentType || docInfo?.fileType || "").toLowerCase().includes("pdf") ||
-    String(docInfo?.fileName || "").toLowerCase().endsWith(".pdf") ||
-    String(docInfo?.dataUrl || "").startsWith("data:application/pdf");
+  const isPdf = isPdfFileEntry(docInfo);
+  const pdfFileName = normalizeDownloadFileName(docInfo?.fileName || docInfo?.name || "proof.pdf", "proof.pdf", "application/pdf");
 
-  previewEl.innerHTML = `
-    <div style="padding: 16px; text-align: center; color: #64748b; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
-      ${escapeHtml(t("loadingDocumentPreview"))}
-    </div>
-  `;
+  if (isPdf) {
+    previewEl.innerHTML = `
+      <div style="padding: 16px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px;">
+        <p style="margin: 0 0 12px; font-weight: 600; color: #0f172a; word-break: break-word;">📄 ${escapeHtml(pdfFileName)}</p>
+        <div style="display: flex; gap: 8px; justify-content: center; flex-wrap: wrap;">
+          <button type="button" id="btn-doc-view-pdf" class="btn-primary-action">${escapeHtml(t("btnViewPdf"))}</button>
+          <button type="button" id="btn-doc-download-pdf" class="btn-secondary-action">${escapeHtml(t("btnDownloadShort"))}</button>
+        </div>
+      </div>
+    `;
+    document.getElementById("btn-doc-view-pdf")?.addEventListener("click", () => {
+      openPdfViewerModal({
+        fileEntry: docInfo,
+        fileName: pdfFileName,
+        title: `${studentName || studentId} — ${getTaskLabel(taskId)}`
+      });
+    });
+    document.getElementById("btn-doc-download-pdf")?.addEventListener("click", () => {
+      downloadFileEntry(docInfo, pdfFileName);
+    });
+    // Pre-warm Storage payload quietly so synchronous tap on Download/View works even faster on iOS
+    void resolveFilePayload(docInfo, "application/pdf").catch(() => {});
+  } else {
+    previewEl.innerHTML = `
+      <div style="padding: 16px; text-align: center; color: #64748b; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
+        ${escapeHtml(t("loadingDocumentPreview"))}
+      </div>
+    `;
 
-  resolveFileObjectUrl(docInfo, isPdf ? "application/pdf" : docInfo?.contentType || docInfo?.fileType || "image/png")
-    .then((fileUrl) => {
-      if (loadSeq !== docModalLoadSeq) return;
-      if (!fileUrl) {
-        previewEl.innerHTML = `<div style="padding: 16px; color: #b91c1c;">${escapeHtml(t("noStoragePdfToView"))}</div>`;
-        return;
-      }
-      if (isPdf) {
-        previewEl.innerHTML = `
-          <div style="padding: 16px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
-            <p style="margin: 0 0 10px; font-weight: 600;">📄 ${escapeHtml(docInfo?.fileName || "Document.pdf")}</p>
-            <a href="${escapeHtml(fileUrl)}" download="${escapeHtml(docInfo?.fileName || "proof.pdf")}" target="_blank" rel="noopener" class="btn-primary-action" style="display: inline-block; text-decoration: none;">${escapeHtml(
-              t("btnDownloadOpenPdf")
-            )}</a>
-          </div>
-        `;
-      } else {
+    resolveFileObjectUrl(docInfo, docInfo?.contentType || docInfo?.fileType || "image/png")
+      .then((fileUrl) => {
+        if (loadSeq !== docModalLoadSeq) return;
+        if (!fileUrl) {
+          previewEl.innerHTML = `<div style="padding: 16px; color: #b91c1c;">${escapeHtml(t("noStoragePdfToView"))}</div>`;
+          return;
+        }
         previewEl.innerHTML = `
           <img src="${escapeHtml(fileUrl)}" alt="${escapeHtml(t("docModalTitle"))}" style="max-width: 100%; max-height: 280px; border-radius: 8px; border: 1px solid #e2e8f0;" />
         `;
-      }
-    })
-    .catch((err) => {
-      console.error("[Storage] openDocumentModal preview failed:", err?.code, err?.message, err);
-      if (loadSeq !== docModalLoadSeq) return;
-      previewEl.innerHTML = `
-        <div style="padding: 14px; color: #b91c1c; background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px;">
-          ${escapeHtml(t("filePreviewLoadFailed", { code: err?.code || err?.message || "unknown" }))}
-        </div>
-      `;
-    });
+      })
+      .catch((err) => {
+        console.error("[Storage] openDocumentModal preview failed:", err?.code, err?.message, err);
+        if (loadSeq !== docModalLoadSeq) return;
+        previewEl.innerHTML = `
+          <div style="padding: 14px; color: #b91c1c; background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px;">
+            ${escapeHtml(t("filePreviewLoadFailed", { code: err?.code || err?.message || "unknown" }))}
+          </div>
+        `;
+      });
+  }
 
   if (noteRow && noteText) {
     if (docInfo.note) {
@@ -8192,12 +9319,12 @@ async function openDocumentModal({ studentId, studentName, taskId, docInfo, view
     `;
     document.getElementById("btn-doc-approve")?.addEventListener("click", async () => {
       const note = (reviewerInput?.value || "").trim();
-      modal.style.display = "none";
+      closeDocModal();
       await updateDocumentReviewStatus(studentId, taskId, "approved", note);
     });
     document.getElementById("btn-doc-reject")?.addEventListener("click", async () => {
       const note = (reviewerInput?.value || "").trim() || t("defaultRejectNote");
-      modal.style.display = "none";
+      closeDocModal();
       await updateDocumentReviewStatus(studentId, taskId, "rejected", note);
     });
   } else if (viewerRole === "student") {
@@ -8208,7 +9335,7 @@ async function openDocumentModal({ studentId, studentName, taskId, docInfo, view
       <button type="button" class="modal-btn" id="btn-doc-close-dyn">${escapeHtml(t("closeBtn"))}</button>
     `;
     document.getElementById("btn-doc-replace")?.addEventListener("click", () => {
-      modal.style.display = "none";
+      closeDocModal();
       pendingUploadTaskId = taskId;
       document.getElementById("task-doc-input")?.click();
     });
@@ -8219,16 +9346,18 @@ async function openDocumentModal({ studentId, studentName, taskId, docInfo, view
   }
 
   document.getElementById("btn-doc-close-dyn")?.addEventListener("click", () => {
-    modal.style.display = "none";
+    closeDocModal();
   });
 
   modal.style.display = "flex";
+  if (historyMode === "push" && typeof navHistory !== "undefined") {
+    navHistory.pushModal("doc-modal", { studentId, studentName, taskId, docInfo, viewerRole });
+  }
 }
 
 ["doc-modal-close", "doc-modal-close-btn"].forEach((id) => {
   document.getElementById(id)?.addEventListener("click", () => {
-    const modal = document.getElementById("doc-modal");
-    if (modal) modal.style.display = "none";
+    closeDocModal();
   });
 });
 
@@ -8674,8 +9803,8 @@ async function requestUrgentPushPermission(interactive = false) {
       showToast(t("toastPushAlertsEnabledTitle"), t("toastPushAlertsEnabledMsg"), "success");
       await dispatchSystemBarNotification(t("testAlertTitle"), {
         body: t("testAlertBody"),
-        icon: "icons/icon-192.png",
-        badge: "icons/icon-192.png",
+        icon: "/icons/icon-192.png",
+        badge: "/icons/icon-192.png",
         tag: "ksu-compass-push-ready",
         renotify: true,
         vibrate: [200, 100, 200]
@@ -8705,8 +9834,8 @@ document.getElementById("btn-test-browser-push")?.addEventListener("click", asyn
   if (typeof window !== "undefined" && "Notification" in window && window.Notification.permission === "granted") {
     await dispatchSystemBarNotification(t("testAlertTitle"), {
       body: t("testAlertBody"),
-      icon: "icons/icon-192.png",
-      badge: "icons/icon-192.png",
+      icon: "/icons/icon-192.png",
+      badge: "/icons/icon-192.png",
       tag: `ksu-compass-test-${Date.now()}`,
       renotify: true,
       vibrate: [200, 100, 200]
@@ -8736,8 +9865,8 @@ async function triggerNativeUrgentPushNotification(alertItem) {
 
   const options = {
     body: alertItem.pushBody || alertItem.message,
-    icon: "icons/icon-192.png",
-    badge: "icons/icon-192.png",
+    icon: "/icons/icon-192.png",
+    badge: "/icons/icon-192.png",
     tag: alertItem.id,
     renotify: true,
     requireInteraction: true,
@@ -8971,6 +10100,7 @@ document.getElementById("btn-urgent-alert-action")?.addEventListener("click", as
         const monthInput = document.getElementById("report-month-input");
         if (monthInput && targetAlert.monthKey) monthInput.value = targetAlert.monthKey;
         if (reportModal) reportModal.style.display = "flex";
+        if (typeof navHistory !== "undefined") navHistory.pushModal("monthly-report");
         await refreshMentorReportModalState();
       }
     } catch (_) {}
@@ -9769,7 +10899,7 @@ async function renderMessengerThreadsList() {
       const cId = btn.getAttribute("data-thread-id");
       const cName = btn.getAttribute("data-thread-name");
       const cRole = btn.getAttribute("data-thread-role");
-      await selectMessengerConversation(cId, cName, cRole, true);
+      await selectMessengerConversation(cId, cName, cRole, true, { historyMode: "push" });
     });
   });
 }
@@ -9780,7 +10910,13 @@ document.getElementById("messenger-search-input")?.addEventListener("input", () 
 
 let selectConversationSeq = 0;
 
-async function selectMessengerConversation(recipientId, recipientName, roleLabel = "", openMobilePane = true) {
+async function selectMessengerConversation(
+  recipientId,
+  recipientName,
+  roleLabel = "",
+  openMobilePane = true,
+  { historyMode = "push" } = {}
+) {
   if (!recipientId) return false;
   const seq = ++selectConversationSeq;
 
@@ -9823,8 +10959,34 @@ async function selectMessengerConversation(recipientId, recipientName, roleLabel
         ? "🏛️"
         : getInitials(activeChatRecipientName);
   }
+  const isMobileViewport = typeof window !== "undefined" && window.innerWidth <= 768;
   if (drawerCard && openMobilePane) {
     drawerCard.classList.add("mobile-thread-open");
+  }
+
+  if (historyMode !== "none" && typeof navHistory !== "undefined") {
+    const threadOpen = Boolean(openMobilePane && isMobileViewport);
+    if (historyMode === "replace") {
+      navHistory.replace((state) => ({
+        ...state,
+        drawerOpen: false,
+        modals: [],
+        chatOpen: true,
+        chatThreadOpen: threadOpen,
+        chatRecipientId: recipientId,
+        chatRecipientName: activeChatRecipientName,
+        chatRoleLabel: activeChatRecipientRoleLabel
+      }));
+    } else if (historyMode === "push") {
+      navHistory.pushChat({
+        chatOpen: true,
+        chatThreadOpen: threadOpen,
+        recipientId,
+        recipientName: activeChatRecipientName,
+        roleLabel: activeChatRecipientRoleLabel,
+        isMobile: isMobileViewport
+      });
+    }
   }
 
   const senderKey = getMyChatKey();
@@ -9844,7 +11006,12 @@ async function selectMessengerConversation(recipientId, recipientName, roleLabel
   return true;
 }
 
-async function openMessengerDrawer(recipientId = null, recipientName = null, roleLabel = "") {
+async function openMessengerDrawer(
+  recipientId = null,
+  recipientName = null,
+  roleLabel = "",
+  { historyMode = "push" } = {}
+) {
   const modal = document.getElementById("chat-modal");
   const drawerCard = document.getElementById("messenger-drawer");
   if (!modal) return false;
@@ -9875,7 +11042,8 @@ async function openMessengerDrawer(recipientId = null, recipientName = null, rol
       recipientId,
       recipientName || matched?.contactName || recipientId,
       roleLabel || matched?.roleTag || t("directMessageRole"),
-      true
+      true,
+      { historyMode }
     );
     return true;
   }
@@ -9888,6 +11056,27 @@ async function openMessengerDrawer(recipientId = null, recipientName = null, rol
   }
 
   const isMobileViewport = typeof window !== "undefined" && window.innerWidth <= 768;
+  if (historyMode !== "none" && typeof navHistory !== "undefined") {
+    if (historyMode === "replace") {
+      navHistory.replace((state) => ({
+        ...state,
+        drawerOpen: false,
+        modals: [],
+        chatOpen: true,
+        chatThreadOpen: false,
+        chatRecipientId: null,
+        chatRecipientName: null,
+        chatRoleLabel: null
+      }));
+    } else if (historyMode === "push") {
+      navHistory.pushChat({
+        chatOpen: true,
+        chatThreadOpen: false,
+        isMobile: isMobileViewport
+      });
+    }
+  }
+
   if (isMobileViewport) {
     if (drawerCard) drawerCard.classList.remove("mobile-thread-open");
     await renderMessengerThreadsList();
@@ -9899,11 +11088,14 @@ async function openMessengerDrawer(recipientId = null, recipientName = null, rol
         activeChatRecipientId,
         activeChatRecipientName,
         activeChatRecipientRoleLabel,
-        false
+        false,
+        { historyMode: "none" }
       );
     } else if (threads.length > 0) {
       const first = threads[0];
-      await selectMessengerConversation(first.contactId, first.contactName, first.roleTag, false);
+      await selectMessengerConversation(first.contactId, first.contactName, first.roleTag, false, {
+        historyMode: "none"
+      });
     } else {
       syncMessengerRoleChromeAndComposer(false);
       await renderMessengerThreadsList();
@@ -9913,16 +11105,24 @@ async function openMessengerDrawer(recipientId = null, recipientName = null, rol
   return true;
 }
 
-async function openChatModal(recipientId, recipientName, roleLabel = "") {
-  return await openMessengerDrawer(recipientId, recipientName, roleLabel);
+async function openChatModal(recipientId, recipientName, roleLabel = "", options = {}) {
+  return await openMessengerDrawer(recipientId, recipientName, roleLabel, options);
 }
 
-function closeMessengerDrawer() {
+function closeMessengerDrawerDom() {
   const modal = document.getElementById("chat-modal");
   const drawerCard = document.getElementById("messenger-drawer");
   if (modal) modal.style.display = "none";
   if (drawerCard) drawerCard.classList.remove("mobile-thread-open");
   subscribeToActiveChatMessages(null);
+}
+
+function closeMessengerDrawer() {
+  if (typeof navHistory !== "undefined" && navHistory.getState().chatOpen) {
+    navHistory.dismissChatModal();
+  } else {
+    closeMessengerDrawerDom();
+  }
 }
 
 document.getElementById("nav-messenger-btn")?.addEventListener("click", () => {
@@ -9932,6 +11132,10 @@ document.getElementById("floating-messenger-fab")?.addEventListener("click", () 
   openMessengerDrawer();
 });
 document.getElementById("messenger-back-btn")?.addEventListener("click", () => {
+  if (typeof navHistory !== "undefined" && navHistory.getState().chatThreadOpen) {
+    navHistory.dismissChatThread();
+    return;
+  }
   const drawerCard = document.getElementById("messenger-drawer");
   if (drawerCard) drawerCard.classList.remove("mobile-thread-open");
   renderMessengerThreadsList();

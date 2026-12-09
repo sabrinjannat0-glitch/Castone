@@ -1,13 +1,4 @@
-import { randomInt } from "node:crypto";
-
 export const KSU_EMAIL_SUFFIX = "@ksu.local";
-export const TEMP_PASSWORD_LENGTH = 10;
-
-// Excludes visually ambiguous characters: 0, O, 1, l (and I, o for clarity)
-const UPPER_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ";
-const LOWER_CHARS = "abcdefghijkmnpqrstuvwxyz";
-const DIGIT_CHARS = "23456789";
-const ALL_PASSWORD_CHARS = `${UPPER_CHARS}${LOWER_CHARS}${DIGIT_CHARS}`;
 
 /**
  * Normalizes a portal person ID (lowercased, trimmed).
@@ -34,27 +25,13 @@ export function extractPersonIdFromKsuEmail(email) {
 }
 
 /**
- * Generates a cryptographically random 10-character temporary password
- * containing no ambiguous characters (0, O, 1, l) and at least one upper,
- * one lower, and one digit.
+ * Builds the deterministic initial password (e.g. ID `a2023848574` -> `2023848574@ks`).
  */
-export function generateTempPassword(length = TEMP_PASSWORD_LENGTH) {
-  const targetLen = Math.max(10, Number(length) || TEMP_PASSWORD_LENGTH);
-  const chars = [
-    UPPER_CHARS[randomInt(0, UPPER_CHARS.length)],
-    LOWER_CHARS[randomInt(0, LOWER_CHARS.length)],
-    DIGIT_CHARS[randomInt(0, DIGIT_CHARS.length)]
-  ];
-  while (chars.length < targetLen) {
-    chars.push(ALL_PASSWORD_CHARS[randomInt(0, ALL_PASSWORD_CHARS.length)]);
-  }
-  for (let i = chars.length - 1; i > 0; i--) {
-    const j = randomInt(0, i + 1);
-    const tmp = chars[i];
-    chars[i] = chars[j];
-    chars[j] = tmp;
-  }
-  return chars.join("");
+export function buildInitialPassword(personId) {
+  const cleanId = normalizePersonId(personId);
+  if (!cleanId) return "";
+  const baseId = cleanId.replace(/^a(?=\d)/, "");
+  return `${baseId}@ks`;
 }
 
 /**
@@ -69,11 +46,12 @@ export function chunkArray(items, chunkSize = 100) {
 }
 
 /**
- * Standard userSettings payload applied whenever a temporary password is issued.
+ * Standard userSettings payload applied when an account is provisioned or reset to `<id>@ks`.
+ * Never blocks login with `mustChangePassword: true`.
  */
-export function buildTempPasswordSettingsPayload(nowIso = new Date().toISOString()) {
+export function buildInitialPasswordSettingsPayload(nowIso = new Date().toISOString()) {
   return {
-    mustChangePassword: true,
+    mustChangePassword: false,
     passwordChanged: false,
     updatedAt: nowIso
   };

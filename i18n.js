@@ -101,7 +101,8 @@ export const translations = {
     signInAsAdmin: "Sign in as Admin →",
     signupBtn: "Need an account? Sign up",
     officeContactInfo:
-      "Accounts and temporary passwords are issued in person by the International Office. If you need a new account or forgot your password, please visit the Global Office (Building 30, Room 201-4) with your student or mentor ID.",
+      "Your default initial password removes the leading 'a' and adds @ks (e.g., ID: a2023848574 → Password: 2023848574@ks). If you changed your password and forgot it, please visit the Global Office (Building 30, Room 201-4) with your ID card.",
+    defaultPasswordHint: "Initial login: ID a2023848574 · Pass 2023848574@ks",
     forgotPasswordTitle: "Password Help",
     closeBtn: "Close",
     cancelBtn: "Cancel",
@@ -255,7 +256,8 @@ export const translations = {
     mentorLatestReport: "Latest: {month}",
     mentorCycleRuleSub: "2 sessions/month · 3-month cycle",
     mentorClickNewReportSub: "Click + New report to submit",
-    studentProgress: "Student progress",
+    studentProgress: "Mentees Progress",
+    menteesProgressCount: "({count} Mentees)",
     mentorCurrentSemester: "Current Semester",
     searchStudentsPlaceholder: "Search students...",
     mentorReportsHistoryTitle: "My Submitted Monthly Reports",
@@ -537,7 +539,9 @@ export const translations = {
     peoplePreviewAssignMentorSub: "Assign a mentor using the dropdown in the table below",
     peoplePreviewIntlStudents: "{count} international students",
     peoplePreviewAvgCompletionSub: "{pct}% average onboarding completion",
-    searchRosterPlaceholder: "Search roster by ID, name, department, or mentor...",
+    searchRosterPlaceholder: "Search roster by ID, name, country, department, or mentor...",
+    filterByCountryAria: "Filter by Country",
+    allCountriesOption: "All Countries",
     filterByDepartmentAria: "Filter by Department",
     allDepartmentsOption: "All Departments",
     btnDeleteSelectedStudents: "🗑️ Delete Selected ({count})",
@@ -574,6 +578,8 @@ export const translations = {
     userIdInputPlaceholder: "e.g. a2024691204 or m01",
     fullNameLabel: "Full Name",
     fullNameInputPlaceholder: "e.g. Test Student",
+    countryLabel: "Country",
+    countryInputPlaceholder: "e.g. India, Pakistan, Bangladesh, Nepal, Sri Lanka...",
     departmentLabel: "Department",
     departmentInputPlaceholder: "e.g. Global Business, Computer Science...",
     emailOptionalLabel: "Email (Optional)",
@@ -581,8 +587,11 @@ export const translations = {
     phoneMentorLabel: "Phone Number (Mentor)",
     phoneInputPlaceholder: "01012345678",
     assignMentorOptionalLabel:
-      "Assign Mentor (Optional — leave blank to auto-assign by Department)",
-    autoAssignByDeptOption: "Auto-assign by Department (or leave Unassigned)...",
+      "Assign Mentor (Optional — leave blank to auto-assign by Country → Department)",
+    autoAssignByDeptOption: "Auto-assign by Country → Department (or leave Unassigned)...",
+    recommendedSameCountryDept: "Recommended — Same Country & Dept",
+    sameCountryMatch: "Same Country",
+    sameDepartmentMatch: "Same Dept",
     toastMissingFieldsTitle: "Missing Fields",
     toastMissingFieldsMsg: "Please enter both User ID and Full Name.",
     deptMismatchNoteMsg:
@@ -949,41 +958,27 @@ export const translations = {
     chatThreadLoadErrorMsg: "Could not load messages ({code}).",
     retryBtn: "Retry",
 
-    // Phase 1: Account Provisioning, Password Reset & Security
-    forcedPasswordChangeNotice:
-      "Security Notice: You are signing in with a temporary password. You must set a new personal password before accessing the portal.",
+    // Account Provisioning & Password Reset (<id>@ks)
     btnCreateLoginAccounts: "Create login accounts for new people",
-    btnSecureDefaultAccounts: "Secure old default-password accounts",
     btnResetPasswordShort: "Reset password",
     resettingPasswordShort: "Resetting...",
     provisioningAccountsBtnBusy: "Creating accounts...",
-    securingDefaultAccountsBtnBusy: "Securing accounts...",
     csvPromptCreateAccountsHeading: "Create login accounts for newly added people",
     csvPromptCreateAccountsDesc:
-      "People added via CSV cannot sign in until an administrator generates their temporary passwords.",
+      "Newly added people sign in using their ID (e.g., a2023848574) and initial password without leading 'a' + @ks (e.g., 2023848574@ks).",
     btnCsvCreateAccounts: "Create Login Accounts Now",
-    credentialsModalTitleProvision: "Issued Login Credentials",
-    credentialsModalTitleReset: "Temporary Password Issued",
-    credentialsModalTitleMigration: "Secured Default-Password Accounts",
-    credentialsHandoutWarning:
-      "SECURITY WARNING: Hand temporary passwords out in person (check their ID card) and delete the downloaded CSV file immediately after distribution. Temporary passwords are never saved to Firestore and cannot be retrieved after closing this window.",
-    credentialsCreatedSummary: "{count} account(s) issued temporary passwords:",
-    credentialsNoneProvisioned:
+    toastAccountsCreatedTitle: "Login Accounts Created",
+    toastAccountsCreatedMsg:
+      "Created {count} login account(s). Example: ID a2023848574 → Pass 2023848574@ks.",
+    toastNoNewAccountsMsg:
       "Every student and mentor on the roster already has a Firebase login account.",
-    credentialsNoneToSecure:
-      "No accounts needed migration — all existing @ksu.local users have already changed away from initial passwords.",
-    btnDownloadCredentialsCsv: "Download credentials CSV",
-    thCredId: "ID",
-    thCredName: "NAME",
-    thCredRole: "ROLE",
-    thCredTempPassword: "TEMP PASSWORD",
+    toastPasswordResetTitle: "Password Reset to Default",
+    toastPasswordResetMsg:
+      "Reset password for {id} to {password}.",
     errAccountCallableFailed:
       "Could not process account operation ({code}). Please verify Cloud Functions are deployed or running.",
     errAccountPermissionDenied:
       "Admin permission denied ({code}). Verify your admin record and try again.",
-    toastCredentialsCsvDownloadedTitle: "Credentials CSV Downloaded",
-    toastCredentialsCsvDownloadedMsg:
-      "Distribute passwords in person and delete this file immediately afterward.",
     legacyMigrationCardTitle: "🔄 Legacy Data Migration",
     legacyMigrationCardSub:
       "Move legacy inline files to Cloud Storage and legacy message arrays into subcollections. Safe to re-run anytime.",
@@ -1009,7 +1004,28 @@ export const translations = {
     filePreviewLoadFailed:
       "Could not load file preview from Storage ({code}).",
     noStoragePdfToView:
-      "This PDF file could not be found in Cloud Storage or legacy data."
+      "This PDF file could not be found in Cloud Storage or legacy data.",
+    pdfBackBtn: "← Back",
+    pdfBackCloseAria: "Back or close PDF viewer",
+    pdfPrevPage: "‹ Prev",
+    pdfNextPage: "Next ›",
+    pdfFitWidthBtn: "Fit",
+    pdfZoomInAria: "Zoom in PDF",
+    pdfZoomOutAria: "Zoom out PDF",
+    pdfLoadingPages: "Rendering PDF pages...",
+    pdfPageStatus: "Page {current} / {total}",
+    pdfTotalPagesPill: "{total} pages",
+    pdfSinglePagePill: "1 page",
+    pdfShareOrSaveBtn: "⤓ Save / Share PDF",
+    pdfTapToSavePrompt: "Tap below to save or share \"{name}\" on your device:",
+    pdfFallbackNotice:
+      "Opened compatibility PDF frame. If pages do not appear, tap Download below.",
+    pdfDownloadReadyTitle: "PDF Ready to Save",
+    pdfDownloadStartedTitle: "Downloading PDF",
+    pdfDownloadStartedMsg: "Saving \"{name}\"...",
+    pdfOpenBrowserViewerBtn: "↗ Open in Browser PDF Viewer",
+    pdfRenderErrorFallback:
+      "Could not display PDF pages in the viewer ({code}). You can still open it in your browser or download it below."
   },
 
   ko: {
@@ -1109,7 +1125,8 @@ export const translations = {
     signInAsAdmin: "관리자로 로그인 →",
     signupBtn: "계정이 없으신가요? 가입하기",
     officeContactInfo:
-      "계정 및 임시 비밀번호는 대외교류처에서 대면으로 발급합니다. 계정이 없거나 비밀번호를 잊으셨다면 학생증 또는 멘토 ID를 지참하여 글로벌 오피스(30호관 201-4호)를 방문해주세요.",
+      "초기 기본 비밀번호는 ID에서 맨 앞 'a'를 제외하고 @ks를 붙인 값입니다 (예: ID: a2023848574 → 비밀번호: 2023848574@ks). 비밀번호를 변경한 후 잊으셨다면 신분증을 지참하여 글로벌 오피스(30호관 201-4호)를 방문해주세요.",
+    defaultPasswordHint: "초기 로그인: ID a2023848574 · 비밀번호 2023848574@ks",
     forgotPasswordTitle: "비밀번호 도움말",
     closeBtn: "닫기",
     cancelBtn: "취소",
@@ -1264,6 +1281,7 @@ export const translations = {
     mentorCycleRuleSub: "월 2회 상담 · 3개월 주기",
     mentorClickNewReportSub: "+ 보고서 작성 버튼을 눌러 제출하세요",
     studentProgress: "멘티별 진행 현황",
+    menteesProgressCount: "({count}명)",
     mentorCurrentSemester: "현재 학기",
     searchStudentsPlaceholder: "학생 이름 또는 학번 검색...",
     mentorReportsHistoryTitle: "제출한 월간 활동 보고서",
@@ -1545,7 +1563,9 @@ export const translations = {
     peoplePreviewAssignMentorSub: "아래 표의 드롭다운에서 담당 멘토를 배정하세요",
     peoplePreviewIntlStudents: "외국인 유학생 {count}명",
     peoplePreviewAvgCompletionSub: "평균 온보딩 완료율 {pct}%",
-    searchRosterPlaceholder: "ID, 이름, 학과 또는 담당 멘토로 검색...",
+    searchRosterPlaceholder: "ID, 이름, 국가, 학과 또는 담당 멘토로 검색...",
+    filterByCountryAria: "국가별 필터",
+    allCountriesOption: "전체 국가",
     filterByDepartmentAria: "학과별 필터",
     allDepartmentsOption: "전체 학과",
     btnDeleteSelectedStudents: "🗑️ 선택 삭제 ({count})",
@@ -1582,6 +1602,8 @@ export const translations = {
     userIdInputPlaceholder: "예: a2024691204 또는 m01",
     fullNameLabel: "성명",
     fullNameInputPlaceholder: "예: 홍길동",
+    countryLabel: "국가",
+    countryInputPlaceholder: "예: India, Pakistan, Bangladesh, Nepal, Sri Lanka...",
     departmentLabel: "학과",
     departmentInputPlaceholder: "예: 글로벌비즈니스학과, 컴퓨터공학과...",
     emailOptionalLabel: "이메일 (선택)",
@@ -1589,8 +1611,11 @@ export const translations = {
     phoneMentorLabel: "전화번호 (멘토)",
     phoneInputPlaceholder: "01012345678",
     assignMentorOptionalLabel:
-      "담당 멘토 배정 (선택 — 비워두면 동일 학과 멘토로 자동 배정)",
-    autoAssignByDeptOption: "학과 기준 자동 배정 (또는 미배정 유지)...",
+      "담당 멘토 배정 (선택 — 비워두면 국가 → 학과 우선순위로 자동 배정)",
+    autoAssignByDeptOption: "국가 → 학과 기준 자동 배정 (또는 미배정 유지)...",
+    recommendedSameCountryDept: "추천 — 동일 국가 및 학과",
+    sameCountryMatch: "동일 국가",
+    sameDepartmentMatch: "동일 학과",
     toastMissingFieldsTitle: "필수 항목 누락",
     toastMissingFieldsMsg: "사용자 ID와 성명을 모두 입력해주세요.",
     deptMismatchNoteMsg:
@@ -1955,41 +1980,27 @@ export const translations = {
     chatThreadLoadErrorMsg: "대화 내역을 불러오지 못했습니다 ({code}).",
     retryBtn: "다시 시도",
 
-    // Phase 1: Account Provisioning, Password Reset & Security
-    forcedPasswordChangeNotice:
-      "보안 안내: 임시 비밀번호로 로그인하셨습니다. 포털을 이용하기 전에 반드시 새 개인 비밀번호를 설정해주세요.",
+    // Account Provisioning & Password Reset (<id>@ks)
     btnCreateLoginAccounts: "신규 인원 로그인 계정 생성",
-    btnSecureDefaultAccounts: "기존 초기 비밀번호 계정 보안 전환",
     btnResetPasswordShort: "비밀번호 초기화",
     resettingPasswordShort: "초기화 중...",
     provisioningAccountsBtnBusy: "계정 생성 중...",
-    securingDefaultAccountsBtnBusy: "보안 전환 중...",
     csvPromptCreateAccountsHeading: "새로 추가된 인원의 로그인 계정 생성",
     csvPromptCreateAccountsDesc:
-      "CSV로 추가된 인원은 관리자가 임시 비밀번호를 생성해야 로그인할 수 있습니다.",
+      "새로 추가된 인원은 ID (예: a2023848574)와 맨 앞 'a'를 제외한 @ks 비밀번호 (예: 2023848574@ks)로 로그인할 수 있습니다.",
     btnCsvCreateAccounts: "지금 로그인 계정 생성",
-    credentialsModalTitleProvision: "발급된 로그인 계정 정보",
-    credentialsModalTitleReset: "임시 비밀번호 발급 완료",
-    credentialsModalTitleMigration: "기존 초기 비밀번호 계정 보안 전환 완료",
-    credentialsHandoutWarning:
-      "보안 경고: 임시 비밀번호는 반드시 본인 확인(신분증/학생증) 후 대면으로 전달하고, 전달 완료 즉시 다운로드한 CSV 파일을 삭제하세요. 임시 비밀번호는 Firestore에 저장되지 않으며 이 창을 닫으면 다시 확인할 수 없습니다.",
-    credentialsCreatedSummary: "총 {count}개 계정에 임시 비밀번호가 발급되었습니다:",
-    credentialsNoneProvisioned:
+    toastAccountsCreatedTitle: "로그인 계정 생성 완료",
+    toastAccountsCreatedMsg:
+      "총 {count}개 계정이 생성되었습니다. 예: ID a2023848574 → 비밀번호 2023848574@ks.",
+    toastNoNewAccountsMsg:
       "명단에 있는 모든 학생과 멘토에게 이미 로그인 계정이 생성되어 있습니다.",
-    credentialsNoneToSecure:
-      "전환이 필요한 계정이 없습니다. 기존 모든 계정이 이미 개인 비밀번호로 변경되었습니다.",
-    btnDownloadCredentialsCsv: "계정 정보 CSV 다운로드",
-    thCredId: "아이디",
-    thCredName: "이름",
-    thCredRole: "역할",
-    thCredTempPassword: "임시 비밀번호",
+    toastPasswordResetTitle: "기본 비밀번호로 초기화 완료",
+    toastPasswordResetMsg:
+      "{id} 계정의 비밀번호가 {password}로 초기화되었습니다.",
     errAccountCallableFailed:
       "계정 작업을 처리할 수 없습니다 ({code}). Cloud Functions 배포 또는 실행 상태를 확인해주세요.",
     errAccountPermissionDenied:
       "관리자 권한이 거부되었습니다 ({code}). 관리자 계정을 확인한 후 다시 시도해주세요.",
-    toastCredentialsCsvDownloadedTitle: "계정 정보 CSV 다운로드됨",
-    toastCredentialsCsvDownloadedMsg:
-      "비밀번호를 대면으로 전달한 후 이 파일을 즉시 삭제하세요.",
     legacyMigrationCardTitle: "🔄 기존 데이터 마이그레이션",
     legacyMigrationCardSub:
       "기존 인라인 파일을 Cloud Storage로, 기존 메시지 배열을 하위 컬렉션으로 안전하게 이전합니다. 중복 실행해도 안전합니다.",
@@ -2015,7 +2026,28 @@ export const translations = {
     filePreviewLoadFailed:
       "Storage에서 파일 미리보기를 불러올 수 없습니다 ({code}).",
     noStoragePdfToView:
-      "Cloud Storage 또는 기존 데이터에서 이 PDF 파일을 찾을 수 없습니다."
+      "Cloud Storage 또는 기존 데이터에서 이 PDF 파일을 찾을 수 없습니다.",
+    pdfBackBtn: "← 뒤로",
+    pdfBackCloseAria: "뒤로 가기 또는 PDF 뷰어 닫기",
+    pdfPrevPage: "‹ 이전",
+    pdfNextPage: "다음 ›",
+    pdfFitWidthBtn: "맞춤",
+    pdfZoomInAria: "PDF 확대",
+    pdfZoomOutAria: "PDF 축소",
+    pdfLoadingPages: "PDF 페이지를 불러오는 중...",
+    pdfPageStatus: "{current} / {total} 페이지",
+    pdfTotalPagesPill: "총 {total}페이지",
+    pdfSinglePagePill: "1페이지",
+    pdfShareOrSaveBtn: "⤓ PDF 저장 / 공유",
+    pdfTapToSavePrompt: "\"{name}\" 파일을 기기에 저장하려면 아래 버튼을 누르세요:",
+    pdfFallbackNotice:
+      "호환 PDF 뷰어로 열렸습니다. 페이지가 보이지 않으면 아래 다운로드를 눌러주세요.",
+    pdfDownloadReadyTitle: "PDF 저장 준비 완료",
+    pdfDownloadStartedTitle: "PDF 다운로드 중",
+    pdfDownloadStartedMsg: "\"{name}\" 저장을 시작합니다...",
+    pdfOpenBrowserViewerBtn: "↗ 브라우저 PDF 뷰어로 열기",
+    pdfRenderErrorFallback:
+      "뷰어에서 PDF 페이지를 표시할 수 없습니다 ({code}). 아래 버튼으로 브라우저에서 열거나 다운로드할 수 있습니다."
   }
 };
 

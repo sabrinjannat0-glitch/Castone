@@ -9,10 +9,9 @@ import { setGlobalOptions } from "firebase-functions/v2/options";
 import {
   normalizePersonId,
   toKsuEmail,
-  extractPersonIdFromKsuEmail,
-  generateTempPassword,
+  buildInitialPassword,
   chunkArray,
-  buildTempPasswordSettingsPayload
+  buildInitialPasswordSettingsPayload
 } from "./accountHelpers.js";
 import {
   runMigrateLegacyFiles,
@@ -175,23 +174,23 @@ export async function handleProvisionAccounts({ authContext, data, authClient, d
     const email = toKsuEmail(person.id);
     if (existingEmails.has(email)) continue;
 
-    const tempPassword = generateTempPassword();
+    const initialPassword = buildInitialPassword(person.id);
     try {
       await authClient.createUser({
         email,
-        password: tempPassword,
+        password: initialPassword,
         displayName: person.name
       });
       existingEmails.add(email);
       settingsUpdates.push({
         id: person.id,
-        payload: buildTempPasswordSettingsPayload(nowIso)
+        payload: buildInitialPasswordSettingsPayload(nowIso)
       });
       createdAccounts.push({
         id: person.id,
         name: person.name,
         role: person.role,
-        tempPassword
+        initialPassword
       });
     } catch (err) {
       // Concurrent provisioning created this email first; skip cleanly without failing batch
@@ -208,7 +207,7 @@ export async function handleProvisionAccounts({ authContext, data, authClient, d
 }
 
 /**
- * Core handler for Global Office in-person password reset for a specific user ID.
+ * Core handler for resetting a user's password back to deterministic `<id>@ks`.
  */
 export async function handleResetUserPassword({ authContext, data, authClient, db }) {
   await assertAdminCaller(authContext, db);
@@ -229,7 +228,7 @@ export async function handleResetUserPassword({ authContext, data, authClient, d
 
   const email = toKsuEmail(personId);
   const displayName = String(rosterData.name || personId);
-  const tempPassword = generateTempPassword();
+  const initialPassword = buildInitialPassword(personId);
 
   let existingUser = null;
   try {
@@ -242,14 +241,14 @@ export async function handleResetUserPassword({ authContext, data, authClient, d
 
   if (existingUser) {
     await authClient.updateUser(existingUser.uid, {
-      password: tempPassword,
+      password: initialPassword,
       displayName
     });
     await authClient.revokeRefreshTokens(existingUser.uid);
   } else {
     await authClient.createUser({
       email,
-      password: tempPassword,
+      password: initialPassword,
       displayName
     });
   }
@@ -257,86 +256,14 @@ export async function handleResetUserPassword({ authContext, data, authClient, d
   await db
     .collection("userSettings")
     .doc(personId)
-    .set(buildTempPasswordSettingsPayload(new Date().toISOString()), { merge: true });
+    .set(buildInitialPasswordSettingsPayload(new Date().toISOString()), { merge: true });
 
   return {
     id: personId,
     name: displayName,
     role: rosterData.role,
-    tempPassword
+    initialPassword
   };
-}
-
-/**
- * Core handler for one-time migration securing any existing @ksu.local user whose
- * userSettings.passwordChanged !== true (accounts that may still hold guessable passwords).
- */
-export async function handleResetDefaultPasswordAccounts({ authContext, authClient, db }) {
-  await assertAdminCaller(authContext, db);
-
-  const allUsers = await listAllAuthUsers(authClient);
-  const ksuUsers = allUsers
-    .map((user) => ({
-      user,
-      personId: extractPersonIdFromKsuEmail(user?.email)
-    }))
-    .filter((entry) => Boolean(entry.personId));
-
-  if (ksuUsers.length === 0) {
-    return [];
-  }
-
-  const settingsMap = new Map();
-  const rosterMap = new Map();
-  for (const chunk of chunkArray(ksuUsers, 100)) {
-    const settingsRefs = chunk.map((e) => db.collection("userSettings").doc(e.personId));
-    const rosterRefs = chunk.map((e) => db.collection("roster").doc(e.personId));
-    const [settingsSnaps, rosterSnaps] = await Promise.all([
-      db.getAll(...settingsRefs),
-      db.getAll(...rosterRefs)
-    ]);
-    settingsSnaps.forEach((snap) => {
-      if (snap.exists) settingsMap.set(normalizePersonId(snap.id), snap.data() || {});
-    });
-    rosterSnaps.forEach((snap) => {
-      if (snap.exists) rosterMap.set(normalizePersonId(snap.id), snap.data() || {});
-    });
-  }
-
-  const targets = ksuUsers.filter(({ personId }) => {
-    const settings = settingsMap.get(personId);
-    return !settings || settings.passwordChanged !== true;
-  });
-
-  if (targets.length === 0) {
-    return [];
-  }
-
-  targets.sort((a, b) => a.personId.localeCompare(b.personId));
-  const nowIso = new Date().toISOString();
-  const resetAccounts = [];
-  const settingsUpdates = [];
-
-  for (const { user, personId } of targets) {
-    const rosterData = rosterMap.get(personId) || {};
-    const tempPassword = generateTempPassword();
-    await authClient.updateUser(user.uid, { password: tempPassword });
-    await authClient.revokeRefreshTokens(user.uid);
-
-    settingsUpdates.push({
-      id: personId,
-      payload: buildTempPasswordSettingsPayload(nowIso)
-    });
-    resetAccounts.push({
-      id: personId,
-      name: String(rosterData.name || user.displayName || personId),
-      role: String(rosterData.role || "student"),
-      tempPassword
-    });
-  }
-
-  await commitUserSettingsUpdates(db, settingsUpdates);
-  return resetAccounts;
 }
 
 export const provisionAccounts = onCall(REGION_OPTS, async (request) => {
@@ -352,14 +279,6 @@ export const resetUserPassword = onCall(REGION_OPTS, async (request) => {
   return await handleResetUserPassword({
     authContext: request.auth,
     data: request.data,
-    authClient: getAuth(),
-    db: getFirestore()
-  });
-});
-
-export const resetDefaultPasswordAccounts = onCall(REGION_OPTS, async (request) => {
-  return await handleResetDefaultPasswordAccounts({
-    authContext: request.auth,
     authClient: getAuth(),
     db: getFirestore()
   });

@@ -1,14 +1,13 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
-  generateTempPassword,
+  buildInitialPassword,
   extractPersonIdFromKsuEmail
 } from "./accountHelpers.js";
 import {
   assertAdminCaller,
   handleProvisionAccounts,
   handleResetUserPassword,
-  handleResetDefaultPasswordAccounts,
   handleMigrateLegacyFiles,
   handleMigrateLegacyChats,
   handleUrgentWarningCreated,
@@ -219,19 +218,12 @@ function createFakeAuth(initialUsers = []) {
   };
 }
 
-describe("Cloud Functions — Phase 1 Account Takeover Prevention", () => {
-  it("generateTempPassword creates random 10-char unambiguous passwords with no 0/O/1/l", () => {
-    const seen = new Set();
-    for (let i = 0; i < 200; i++) {
-      const pw = generateTempPassword();
-      assert.equal(pw.length, 10);
-      assert.equal(/[0O1l]/.test(pw), false, `Ambiguous char found in: ${pw}`);
-      assert.equal(/[A-Z]/.test(pw), true);
-      assert.equal(/[a-z]/.test(pw), true);
-      assert.equal(/[2-9]/.test(pw), true);
-      seen.add(pw);
-    }
-    assert.ok(seen.size > 190);
+describe("Cloud Functions — Deterministic Initial Passwords (a2023848574 -> 2023848574@ks)", () => {
+  it("buildInitialPassword strips leading 'a' before digits and appends @ks", () => {
+    assert.equal(buildInitialPassword("a2023848574"), "2023848574@ks");
+    assert.equal(buildInitialPassword("  A2023848574 "), "2023848574@ks");
+    assert.equal(buildInitialPassword("2023848574"), "2023848574@ks");
+    assert.equal(buildInitialPassword("M0001"), "m0001@ks");
     assert.equal(extractPersonIdFromKsuEmail("a2024100103@ksu.local"), "a2024100103");
     assert.equal(extractPersonIdFromKsuEmail("admin@ksu.ac.kr"), "");
   });
@@ -246,11 +238,11 @@ describe("Cloud Functions — Phase 1 Account Takeover Prevention", () => {
     assert.equal(uid, "uid_admin");
   });
 
-  it("provisionAccounts creates Auth users only for missing roster people, sets mustChangePassword=true & passwordChanged=false", async () => {
+  it("provisionAccounts creates Auth users with 2023848574@ks for a2023848574 and mustChangePassword=false", async () => {
     const db = createFakeDb({
       admins: { uid_admin: { email: "admin@ksu.ac.kr" } },
       roster: {
-        a2024100103: { role: "student", name: "Alice Kim" },
+        a2023848574: { role: "student", name: "Test Student" },
         a2024564001: { role: "student", name: "Bob Park" },
         m0001: { role: "mentor", name: "Mia Li" }
       }
@@ -267,92 +259,58 @@ describe("Cloud Functions — Phase 1 Account Takeover Prevention", () => {
     });
 
     assert.equal(created.length, 2);
-    const ids = created.map((c) => c.id).sort();
-    assert.deepEqual(ids, ["a2024100103", "m0001"]);
+    assert.deepEqual(
+      created.map((c) => [c.id, c.initialPassword]).sort((a, b) => a[0].localeCompare(b[0])),
+      [
+        ["a2023848574", "2023848574@ks"],
+        ["m0001", "m0001@ks"]
+      ]
+    );
+
     for (const item of created) {
-      assert.equal(item.tempPassword.length, 10);
-      assert.equal(/[0O1l]/.test(item.tempPassword), false);
       const settings = db._store.get("userSettings").get(item.id);
-      assert.equal(settings.mustChangePassword, true);
+      assert.equal(settings.mustChangePassword, false);
       assert.equal(settings.passwordChanged, false);
     }
 
     // Subsequent call with subset ids skips all already-created accounts
     const second = await handleProvisionAccounts({
       authContext: { uid: "uid_admin" },
-      data: { ids: ["a2024100103", "m0001"] },
+      data: { ids: ["a2023848574", "m0001"] },
       authClient,
       db
     });
     assert.deepEqual(second, []);
   });
 
-  it("resetUserPassword resets temp password, sets mustChangePassword=true, revokes refresh tokens", async () => {
+  it("resetUserPassword resets a2023848574 password to 2023848574@ks, sets mustChangePassword=false, and revokes refresh tokens", async () => {
     const db = createFakeDb({
       admins: { uid_admin: { email: "admin@ksu.ac.kr" } },
       roster: {
-        a2024100103: { role: "student", name: "Alice Kim" }
+        a2023848574: { role: "mentor", name: "Test Mentor" }
       },
       userSettings: {
-        a2024100103: { passwordChanged: true, mustChangePassword: false }
+        a2023848574: { passwordChanged: true, mustChangePassword: false }
       }
     });
     const authClient = createFakeAuth([
-      { uid: "uid_alice", email: "a2024100103@ksu.local", password: "ForgottenPassword123!" }
+      { uid: "uid_stu", email: "a2023848574@ksu.local", password: "ForgottenPassword123!" }
     ]);
 
     const res = await handleResetUserPassword({
       authContext: { uid: "uid_admin" },
-      data: { id: "A2024100103" },
+      data: { id: "A2023848574" },
       authClient,
       db
     });
 
-    assert.equal(res.id, "a2024100103");
-    assert.equal(res.tempPassword.length, 10);
-    assert.equal(/[0O1l]/.test(res.tempPassword), false);
-    assert.deepEqual(authClient._revokedUids, ["uid_alice"]);
-    assert.equal(authClient._usersByUid.get("uid_alice").password, res.tempPassword);
-    const settings = db._store.get("userSettings").get("a2024100103");
-    assert.equal(settings.mustChangePassword, true);
+    assert.equal(res.id, "a2023848574");
+    assert.equal(res.initialPassword, "2023848574@ks");
+    assert.deepEqual(authClient._revokedUids, ["uid_stu"]);
+    assert.equal(authClient._usersByUid.get("uid_stu").password, "2023848574@ks");
+    const settings = db._store.get("userSettings").get("a2023848574");
+    assert.equal(settings.mustChangePassword, false);
     assert.equal(settings.passwordChanged, false);
-  });
-
-  it("resetDefaultPasswordAccounts resets only @ksu.local users where passwordChanged !== true", async () => {
-    const db = createFakeDb({
-      admins: { uid_admin: { email: "admin@ksu.ac.kr" } },
-      roster: {
-        s1: { role: "student", name: "Legacy Missing Settings" },
-        s2: { role: "student", name: "Legacy False Flag" },
-        s3: { role: "student", name: "Secured User" },
-        m1: { role: "mentor", name: "Legacy Mentor" }
-      },
-      userSettings: {
-        s2: { passwordChanged: false },
-        s3: { passwordChanged: true, mustChangePassword: false }
-      }
-    });
-    const authClient = createFakeAuth([
-      { uid: "u_admin", email: "admin@ksu.ac.kr", password: "AdminRealPassword" },
-      { uid: "u_s1", email: "s1@ksu.local", password: "legacy1@ks" },
-      { uid: "u_s2", email: "s2@ksu.local", password: "legacy2@ks" },
-      { uid: "u_s3", email: "s3@ksu.local", password: "PersonalSecurePassword!" },
-      { uid: "u_m1", email: "m1@ksu.local", password: "1@ks" }
-    ]);
-
-    const migrated = await handleResetDefaultPasswordAccounts({
-      authContext: { uid: "uid_admin" },
-      authClient,
-      db
-    });
-
-    assert.deepEqual(
-      migrated.map((x) => x.id).sort(),
-      ["m1", "s1", "s2"]
-    );
-    assert.equal(authClient._usersByUid.get("u_s3").password, "PersonalSecurePassword!");
-    assert.equal(authClient._usersByUid.get("u_admin").password, "AdminRealPassword");
-    assert.deepEqual(authClient._revokedUids.sort(), ["u_m1", "u_s1", "u_s2"]);
   });
 });
 

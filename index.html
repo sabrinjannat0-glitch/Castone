@@ -2,17 +2,17 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#2563eb" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#1C5BBF" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="KSU Compass" />
   <title data-i18n="pageTitle">KSU Compass - International Student Onboarding</title>
   <link rel="manifest" href="manifest.json" />
-  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
-  <link rel="apple-touch-icon" href="icons/icon-192.png" />
-  <link rel="stylesheet" href="style.css" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+  <link rel="stylesheet" href="style.css?v=20261209" />
 </head>
 <body>
 
@@ -262,6 +262,7 @@
             <input type="password" id="student-password" class="auth-input" placeholder="••••••••" autocomplete="current-password" />
             <button type="button" class="auth-password-toggle" data-target="student-password" data-i18n="showPassword">Show</button>
           </div>
+          <p class="auth-default-pw-hint" data-i18n="defaultPasswordHint" style="font-size: 12px; color: #64748b; margin: 6px 0 0;">Initial login: ID a2023848574 · Pass 2023848574@ks</p>
         </div>
 
         <div class="auth-utility-row">
@@ -295,6 +296,7 @@
             <input type="password" id="mentor-password" class="auth-input" placeholder="••••••••" autocomplete="current-password" />
             <button type="button" class="auth-password-toggle" data-target="mentor-password" data-i18n="showPassword">Show</button>
           </div>
+          <p class="auth-default-pw-hint" data-i18n="defaultPasswordHint" style="font-size: 12px; color: #64748b; margin: 6px 0 0;">Initial login: ID a2023848574 · Pass 2023848574@ks</p>
         </div>
 
         <div class="auth-utility-row">
@@ -649,17 +651,25 @@
     <div id="mentor-announcements-banner" style="display: none; margin-bottom: 20px;"></div>
 
     <!-- Student Progress 2-Column Cards Grid -->
-    <div class="mentee-progress-section">
-      <div class="mentee-section-header">
+    <div class="mentee-progress-section" id="mentee-progress-section">
+      <button type="button" class="mentee-progress-toggle-header" id="btn-toggle-mentees-progress" aria-expanded="true" aria-controls="mentees-progress-body">
         <div class="mentee-title-group">
-          <h3 data-i18n="studentProgress">Student progress</h3>
+          <div class="mentee-title-row">
+            <h3 data-i18n="studentProgress">Mentees Progress</h3>
+            <span id="mentees-progress-count-label" class="mentees-progress-count-pill">(0 Mentees)</span>
+          </div>
           <p id="mentor-month-label" data-i18n="mentorCurrentSemester">Current Semester</p>
         </div>
-        <input type="text" id="mentee-search" class="mentee-search-input" placeholder="Search students..." data-i18n-placeholder="searchStudentsPlaceholder" />
-      </div>
+        <span class="mentees-progress-chevron" id="mentees-progress-chevron" aria-hidden="true">▲</span>
+      </button>
 
-      <div class="mentee-cards-grid" id="mentee-list">
-        <!-- Rendered dynamically -->
+      <div id="mentees-progress-body" class="mentees-progress-body">
+        <div class="mentee-search-row">
+          <input type="text" id="mentee-search" class="mentee-search-input" placeholder="Search students..." data-i18n-placeholder="searchStudentsPlaceholder" />
+        </div>
+        <div class="mentee-cards-grid" id="mentee-list">
+          <!-- Rendered dynamically -->
+        </div>
       </div>
     </div>
 
@@ -852,7 +862,7 @@
         <div class="csv-drag-drop-zone" id="csv-drag-drop-zone">
           <span class="csv-zone-title" id="csv-zone-title" data-i18n="chooseCsvFile">Choose a CSV file</span>
           <span class="csv-zone-subtitle" id="csv-zone-subtitle" data-i18n="dragDropHere">or drag and drop here</span>
-          <span id="csv-schema-hint" class="csv-schema-hint">student_id,name,department,mentor_id</span>
+          <span id="csv-schema-hint" class="csv-schema-hint">student_id,name,country,department,mentor_id</span>
         </div>
 
         <button type="button" class="csv-template-link" id="link-download-csv-template" data-i18n="downloadCsvTemplate">Download Student CSV Template</button>
@@ -916,9 +926,6 @@
           <button type="button" class="btn-primary-action" id="btn-provision-accounts">
             🔑 <span data-i18n="btnCreateLoginAccounts">Create login accounts for new people</span>
           </button>
-          <button type="button" class="btn-secondary-action" id="btn-secure-default-accounts">
-            🛡️ <span data-i18n="btnSecureDefaultAccounts">Secure old default-password accounts</span>
-          </button>
           <button type="button" class="btn-secondary-action" id="btn-open-add-person">
             + <span data-i18n="btnAddPerson">Add person</span>
           </button>
@@ -958,7 +965,10 @@
       <!-- Detailed Roster Section (Completely hidden by default in collapsed state ▼) -->
       <div id="detailed-roster-drawer" class="people-roster-accordion-body" hidden style="display: none; margin-top: 20px; border-top: 1px solid #e2e8f0; padding-top: 20px;">
         <div class="people-roster-filter-bar" style="display: flex; gap: 10px; margin-bottom: 16px; flex-wrap: wrap; align-items: center;">
-          <input type="text" id="admin-search-students" class="mentee-search-input" placeholder="Search roster by ID, name, department, or mentor..." data-i18n-placeholder="searchRosterPlaceholder" style="flex: 2; min-width: 210px;" />
+          <input type="text" id="admin-search-students" class="mentee-search-input" placeholder="Search roster by ID, name, country, department, or mentor..." data-i18n-placeholder="searchRosterPlaceholder" style="flex: 2; min-width: 210px;" />
+          <select id="admin-filter-country" class="checklist-filter-select people-country-select" aria-label="Filter by Country" data-i18n-aria-label="filterByCountryAria" style="min-width: 165px; min-height: 42px; font-weight: 600;">
+            <option value="all" data-i18n="allCountriesOption">All Countries</option>
+          </select>
           <select id="admin-filter-department" class="checklist-filter-select people-department-select" aria-label="Filter by Department" data-i18n-aria-label="filterByDepartmentAria" style="min-width: 190px; min-height: 42px; font-weight: 600;">
             <option value="all" data-i18n="allDepartmentsOption">All Departments</option>
           </select>
@@ -1407,6 +1417,28 @@
             <input type="text" id="roster-name" class="auth-input" placeholder="e.g. Test Student" data-i18n-placeholder="fullNameInputPlaceholder" required />
           </div>
           <div class="auth-input-group">
+            <label class="auth-input-label" data-i18n="countryLabel">Country</label>
+            <input type="text" id="roster-country" class="auth-input" list="ksu-country-suggestions" placeholder="e.g. India, Pakistan, Bangladesh, Nepal, Sri Lanka..." data-i18n-placeholder="countryInputPlaceholder" />
+            <datalist id="ksu-country-suggestions">
+              <option value="India"></option>
+              <option value="Pakistan"></option>
+              <option value="Bangladesh"></option>
+              <option value="Nepal"></option>
+              <option value="Uzbekistan"></option>
+              <option value="Sri Lanka"></option>
+              <option value="Vietnam"></option>
+              <option value="China"></option>
+              <option value="Mongolia"></option>
+              <option value="Indonesia"></option>
+              <option value="Myanmar"></option>
+              <option value="Philippines"></option>
+              <option value="Thailand"></option>
+              <option value="Kazakhstan"></option>
+              <option value="Kyrgyzstan"></option>
+              <option value="Japan"></option>
+            </datalist>
+          </div>
+          <div class="auth-input-group">
             <label class="auth-input-label" data-i18n="departmentLabel">Department</label>
             <input type="text" id="roster-department" class="auth-input" list="ksu-department-suggestions" placeholder="e.g. Global Business, Computer Science..." data-i18n-placeholder="departmentInputPlaceholder" required />
             <datalist id="ksu-department-suggestions">
@@ -1427,9 +1459,9 @@
             <input type="tel" id="roster-phone" class="auth-input" placeholder="01012345678" data-i18n-placeholder="phoneInputPlaceholder" />
           </div>
           <div class="auth-input-group" id="roster-mentor-group">
-            <label class="auth-input-label" data-i18n="assignMentorOptionalLabel">Assign Mentor (Optional — leave blank to auto-assign by Department)</label>
+            <label class="auth-input-label" data-i18n="assignMentorOptionalLabel">Assign Mentor (Optional — leave blank to auto-assign by Country → Department)</label>
             <select id="roster-mentor-id" class="auth-input">
-              <option value="" data-i18n="autoAssignByDeptOption">Auto-assign by Department (or leave Unassigned)...</option>
+              <option value="" data-i18n="autoAssignByDeptOption">Auto-assign by Country → Department (or leave Unassigned)...</option>
             </select>
           </div>
         </div>
@@ -1589,43 +1621,67 @@
     </div>
   </div>
 
-  <!-- 11. ADMIN ISSUED CREDENTIALS MODAL (IN-MEMORY ONLY, NEVER STORED TO FIRESTORE) -->
-  <div id="credentials-result-modal" class="modal-overlay" style="display: none;">
-    <div class="modal-card wide-modal" style="max-width: 680px;">
+  <!-- 10. IN-APP FULL-SCREEN MOBILE PDF VIEWER MODAL (PDF.js + Pinch/Zoom + Save/Share) -->
+  <div id="pdf-viewer-modal" class="modal-overlay pdf-viewer-overlay" role="dialog" aria-modal="true" aria-labelledby="pdf-viewer-title" style="display: none;">
+    <div class="pdf-viewer-shell">
+      <header class="pdf-viewer-header">
+        <button type="button" class="pdf-viewer-back-btn" id="pdf-viewer-back-btn" aria-label="Back or close PDF viewer" data-i18n-aria-label="pdfBackCloseAria" data-i18n="pdfBackBtn">← Back</button>
+        <div class="pdf-viewer-title-wrap">
+          <h3 id="pdf-viewer-title">Document.pdf</h3>
+          <span id="pdf-viewer-page-pill" class="pdf-viewer-page-pill">...</span>
+        </div>
+        <div class="pdf-viewer-header-actions">
+          <button type="button" class="pdf-viewer-download-btn" id="pdf-viewer-download-btn" data-i18n="btnDownloadShort">⤓ Download</button>
+          <button type="button" class="pdf-viewer-close-x" id="pdf-viewer-close-btn" aria-label="Close" data-i18n-aria-label="closeBtn">&times;</button>
+        </div>
+      </header>
+
+      <div class="pdf-viewer-toolbar" id="pdf-viewer-toolbar">
+        <div class="pdf-toolbar-group">
+          <button type="button" class="pdf-tool-btn" id="pdf-prev-page" disabled data-i18n="pdfPrevPage">‹ Prev</button>
+          <span id="pdf-page-counter" class="pdf-page-counter">1 / 1</span>
+          <button type="button" class="pdf-tool-btn" id="pdf-next-page" disabled data-i18n="pdfNextPage">Next ›</button>
+        </div>
+        <div class="pdf-toolbar-group">
+          <button type="button" class="pdf-tool-btn" id="pdf-zoom-out" aria-label="Zoom out PDF" data-i18n-aria-label="pdfZoomOutAria">−</button>
+          <span id="pdf-zoom-label" class="pdf-zoom-label">100%</span>
+          <button type="button" class="pdf-tool-btn" id="pdf-zoom-in" aria-label="Zoom in PDF" data-i18n-aria-label="pdfZoomInAria">+</button>
+          <button type="button" class="pdf-tool-btn" id="pdf-zoom-fit" data-i18n="pdfFitWidthBtn">Fit</button>
+        </div>
+      </div>
+
+      <div id="pdf-save-gesture-bar" class="pdf-save-gesture-bar" style="display: none;">
+        <span id="pdf-save-gesture-label"></span>
+        <div class="pdf-save-gesture-actions">
+          <button type="button" class="btn-primary-action pdf-gesture-trigger-btn" id="pdf-save-gesture-trigger-btn" data-i18n="pdfShareOrSaveBtn">⤓ Save / Share PDF</button>
+          <button type="button" class="modal-btn pdf-gesture-dismiss-btn" id="pdf-save-gesture-dismiss-btn" data-i18n="closeBtn">Close</button>
+        </div>
+      </div>
+
+      <div class="pdf-viewer-viewport" id="pdf-viewer-viewport">
+        <div id="pdf-viewer-pages" class="pdf-viewer-pages"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 11. MOBILE PDF SAVE/SHARE READY MODAL (Fresh gesture fallback for iOS/PWA async fetches) -->
+  <div id="pdf-download-ready-modal" class="modal-overlay pdf-download-ready-overlay" role="dialog" aria-modal="true" aria-labelledby="pdf-download-ready-title" style="display: none;">
+    <div class="modal-card" style="max-width: 420px;">
       <div class="modal-header">
-        <h3 id="credentials-modal-title" data-i18n="credentialsModalTitleProvision">Issued Login Credentials</h3>
-        <button type="button" class="modal-close-btn" id="credentials-modal-close" aria-label="Close" data-i18n-aria-label="closeBtn">&times;</button>
+        <h3 id="pdf-download-ready-title" data-i18n="pdfDownloadReadyTitle">PDF Ready to Save</h3>
+        <button type="button" class="modal-close-btn" id="pdf-download-ready-close" aria-label="Close" data-i18n-aria-label="closeBtn">&times;</button>
       </div>
-      <div class="modal-body" style="padding: 20px 24px;">
-        <div id="credentials-warning-banner" style="padding: 12px 14px; border-radius: 10px; background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; font-size: 13px; font-weight: 600; line-height: 1.5; margin-bottom: 14px;" data-i18n="credentialsHandoutWarning">
-          SECURITY WARNING: Hand temporary passwords out in person (check their ID card) and delete the downloaded CSV file immediately after distribution. Temporary passwords are never saved to Firestore and cannot be retrieved after closing this window.
-        </div>
-        <p id="credentials-modal-summary" style="margin: 0 0 10px; font-size: 14px; font-weight: 700; color: #0f172a;"></p>
-        <p id="credentials-empty-msg" style="display: none; margin: 0; font-size: 13.5px; color: #475569;"></p>
-        <div id="credentials-table-wrap" class="arc-table-container" style="max-height: 360px; overflow-y: auto; display: none;">
-          <table class="clean-admin-table">
-            <thead>
-              <tr>
-                <th data-i18n="thCredId">ID</th>
-                <th data-i18n="thCredName">NAME</th>
-                <th data-i18n="thCredRole">ROLE</th>
-                <th data-i18n="thCredTempPassword">TEMP PASSWORD</th>
-              </tr>
-            </thead>
-            <tbody id="credentials-modal-tbody"></tbody>
-          </table>
-        </div>
+      <div class="modal-body" style="padding: 22px 24px; text-align: center;">
+        <p id="pdf-download-ready-message" style="margin: 0 0 16px; font-size: 13.5px; color: #334155; line-height: 1.5;"></p>
+        <button type="button" class="btn-primary-action" id="btn-pdf-download-ready-trigger" style="width: 100%; justify-content: center; min-height: 46px;" data-i18n="pdfShareOrSaveBtn">⤓ Save / Share PDF</button>
       </div>
-      <div class="modal-footer" style="flex-wrap: wrap; gap: 8px;">
-        <button type="button" class="btn-primary-action" id="btn-download-credentials-csv" style="display: none;">
-          ⤓ <span data-i18n="btnDownloadCredentialsCsv">Download credentials CSV</span>
-        </button>
-        <button type="button" class="modal-btn" id="credentials-modal-ok" data-i18n="closeBtn">Close</button>
+      <div class="modal-footer">
+        <button type="button" class="modal-btn" id="pdf-download-ready-cancel" data-i18n="closeBtn">Close</button>
       </div>
     </div>
   </div>
 
   <!-- Scripts -->
-  <script type="module" src="app.js"></script>
+  <script type="module" src="app.js?v=20261209c"></script>
 </body>
 </html>

@@ -1,5 +1,5 @@
 // KSU Compass Service Worker — Handles FCM Web Push & Mobile Top Notification Bar Alerts
-const CACHE_VERSION = "ksu-compass-v4-20261128";
+const CACHE_VERSION = "ksu-compass-v12-20261209c";
 const CACHE_NAME = `ksu-compass-cache-${CACHE_VERSION}`;
 
 self.addEventListener("install", (event) => {
