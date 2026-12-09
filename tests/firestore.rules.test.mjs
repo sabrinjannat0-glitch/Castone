@@ -1085,5 +1085,107 @@ describe("KSU Compass Firestore Security Rules (Step 2)", () => {
       )
     );
   });
+
+  describe("groupChats/{groupId} and messages security rules", () => {
+    it("enforces member-only read/send, per-user mutedBy updates, and mentor-admin member management", async () => {
+    const mentor1Db = ksuUserDb("m0001");
+    const mentor2Db = ksuUserDb("m0002");
+    const stu1Db = ksuUserDb("a2024691204");
+    const stu2Db = ksuUserDb("s0002");
+
+    // Checking non-existent group doc before creation should succeed cleanly
+    await assertSucceeds(getDoc(doc(mentor1Db, "groupChats", "group_m0001")));
+
+    // Mentor m0001 creates their own group chat with a2024691204
+    await assertSucceeds(
+      setDoc(doc(mentor1Db, "groupChats", "group_m0001"), {
+        id: "group_m0001",
+        type: "group",
+        title: "Fake Mentor One's Mentorship Group",
+        mentorId: "m0001",
+        adminIds: ["m0001"],
+        memberIds: ["m0001", "a2024691204"],
+        removedStudentIds: [],
+        mutedBy: {},
+        lastReadAt: {},
+        lastMessage: ""
+      })
+    );
+
+    // Members (m0001 & a2024691204) can read group, list via array-contains, and send messages
+    await assertSucceeds(getDoc(doc(stu1Db, "groupChats", "group_m0001")));
+    const stuGroupSnap = await assertSucceeds(
+      getDocs(query(collection(stu1Db, "groupChats"), where("memberIds", "array-contains", "a2024691204")))
+    );
+    if (stuGroupSnap.size !== 1) {
+      throw new Error(`Expected 1 groupChat for student, got ${stuGroupSnap.size}`);
+    }
+    await assertSucceeds(
+      setDoc(doc(stu1Db, "groupChats", "group_m0001", "messages", "msg1"), {
+        senderId: "a2024691204",
+        senderName: "Fake Student Alpha",
+        senderRole: "student",
+        text: "Hello group!",
+        createdAt: "2026-12-09T10:00:00.000Z"
+      })
+    );
+    await assertSucceeds(getDoc(doc(mentor1Db, "groupChats", "group_m0001", "messages", "msg1")));
+
+    // Non-members (s0002, m0002) cannot read or send messages
+    await assertFails(getDoc(doc(stu2Db, "groupChats", "group_m0001")));
+    await assertFails(getDoc(doc(mentor2Db, "groupChats", "group_m0001")));
+    await assertFails(
+      setDoc(doc(stu2Db, "groupChats", "group_m0001", "messages", "msg_hack"), {
+        senderId: "s0002",
+        senderName: "Outsider",
+        senderRole: "student",
+        text: "Intruder",
+        createdAt: "2026-12-09T10:01:00.000Z"
+      })
+    );
+
+    // Student member can mute/unmute ONLY their own key in mutedBy
+    await assertSucceeds(
+      updateDoc(doc(stu1Db, "groupChats", "group_m0001"), {
+        "mutedBy.a2024691204": "forever"
+      })
+    );
+
+    // Student member CANNOT mute another member or modify memberIds / title
+    await assertFails(
+      updateDoc(doc(stu1Db, "groupChats", "group_m0001"), {
+        "mutedBy.m0001": "forever"
+      })
+    );
+    await assertFails(
+      updateDoc(doc(stu1Db, "groupChats", "group_m0001"), {
+        memberIds: ["m0001", "a2024691204", "s0002"]
+      })
+    );
+    await assertFails(
+      updateDoc(doc(stu1Db, "groupChats", "group_m0001"), {
+        title: "Hacked Group Title"
+      })
+    );
+
+    // Mentor admin (m0001) CAN add/remove students and post system notices
+    await assertSucceeds(
+      updateDoc(doc(mentor1Db, "groupChats", "group_m0001"), {
+        memberIds: ["m0001", "a2024691204", "s0002"],
+        removedStudentIds: []
+      })
+    );
+    await assertSucceeds(
+      setDoc(doc(mentor1Db, "groupChats", "group_m0001", "messages", "sys1"), {
+        senderId: "system",
+        senderName: "System",
+        senderRole: "system",
+        text: "Fake Mentor One added Fake Student Beta to the group",
+        createdAt: "2026-12-09T10:02:00.000Z"
+      })
+    );
+  });
+  });
 });
+
 

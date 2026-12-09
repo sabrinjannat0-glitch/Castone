@@ -32,7 +32,8 @@ import {
   query,
   where,
   orderBy,
-  onSnapshot
+  onSnapshot,
+  serverTimestamp
 } from "https://www.gstatic.com/firebasejs/10.13.1/firebase-firestore.js";
 import {
   ref as storageRef,
@@ -56,8 +57,8 @@ import {
   payloadToUint8Array,
   downloadResolvedPayload,
   withTimeout
-} from "./pdf-helpers.js?v=20261209";
-import { createHistoryController } from "./nav-history.js?v=20261209";
+} from "./pdf-helpers.js?v=20261209d";
+import { createHistoryController } from "./nav-history.js?v=20261209d";
 import {
   normalizeCountryKey,
   formatCountryLabel,
@@ -71,7 +72,14 @@ import {
   parseMentorCsvColumns,
   filterActiveMentorReports,
   findOrphanedMentorReports
-} from "./roster-helpers.js?v=20261209";
+} from "./roster-helpers.js?v=20261209d";
+import {
+  getGroupChatId,
+  isGroupChatId,
+  computeSyncedGroupMembers,
+  isGroupMutedForUser,
+  getMuteExpiryValue
+} from "./group-chat-helpers.js?v=20261209d";
 
 // ============================================================
 // 1. CONSTANTS & GLOBAL STATE
@@ -2222,6 +2230,8 @@ function applyHistoryState(next, prev, { source = "popstate" } = {}) {
     "forgot-password": () => closeForgotPasswordModal({ syncHistory: false }),
     "add-person": () => closeAddPersonModal({ syncHistory: false }),
     "csv-feedback": () => closeCsvImportFeedbackModal({ syncHistory: false }),
+    "group-mute": () => closeGroupMuteModal({ syncHistory: false }),
+    "group-members": () => closeGroupMembersModal({ syncHistory: false }),
     "arc-warning-confirm": () => closeArcWarningConfirmModal({ syncHistory: false }),
     "arc-guide": () => closeArcGuideModal({ syncHistory: false })
   };
@@ -3992,6 +4002,11 @@ async function loadMentorDashboard(mentorId, mentorName) {
       r.role === "student" &&
       String(r.mentorId || "").toLowerCase() === mentorIdLower
   );
+
+  ensureMentorGroupChatSynced(mentorIdLower, {
+    mentorName,
+    assignedStudentIds: assignedStudents.map((s) => String(s._id || "").toLowerCase())
+  });
 
   // Compute KPIs (All 0 if no students assigned; no ARC urgency count on Mentor view)
   let needAttentionCount = 0;
@@ -6161,6 +6176,12 @@ function renderDetailedRosterTable() {
         try {
           await dbSetDoc("roster", sId, { mentorId: newMentorId }, true, { onRetry: performMentorAssign });
           await dbSetDoc("checklists", sId, { mentorId: newMentorId }, true, { onRetry: performMentorAssign });
+          if (initialMentorId && initialMentorId !== newMentorId) {
+            await ensureMentorGroupChatSynced(initialMentorId);
+          }
+          if (newMentorId) {
+            await ensureMentorGroupChatSynced(newMentorId);
+          }
           await loadAdminDashboard();
           showToast(t("toastMentorUpdatedTitle"), t("toastMentorUpdatedMsg", { id: sId }), "success");
         } catch (_) {
@@ -6621,6 +6642,12 @@ document.getElementById("add-person-form")?.addEventListener("submit", async (e)
         } else {
           await dbSetDoc("checklists", userId, { mentorId }, true, { onRetry: performAddPerson });
         }
+      }
+
+      if (role === "mentor") {
+        await ensureMentorGroupChatSynced(userId, { mentorName: name, assignedStudentIds: [] });
+      } else if (role === "student" && mentorId) {
+        await ensureMentorGroupChatSynced(mentorId);
       }
 
       document.getElementById("add-person-form")?.reset();
@@ -7341,6 +7368,18 @@ async function importRosterCsvText(text, options = {}) {
     } catch (provErr) {
       console.warn("[CSV Import] Auto-provision skipped:", provErr?.message || provErr);
     }
+  }
+
+  const touchedMentorIds = Array.from(
+    new Set(
+      [
+        ...parsedMentors.map((m) => String(m.id || "").trim().toLowerCase()),
+        ...preparedStudents.map(({ finalMentorId }) => String(finalMentorId || "").trim().toLowerCase())
+      ].filter(Boolean)
+    )
+  );
+  if (currentRole === "admin" && touchedMentorIds.length > 0) {
+    await Promise.all(touchedMentorIds.map((mId) => ensureMentorGroupChatSynced(mId)));
   }
 
   const summary = {
@@ -9427,20 +9466,26 @@ async function markChannelMessagesAsRead(channelId, minWatermark = "") {
   const myKey = getMyChatKey();
   if (!myKey || !channelId) return;
 
+  const isGroup = isGroupChatId(channelId);
+  const collectionName = isGroup ? "groupChats" : "chats";
   const channelLower = String(channelId).toLowerCase();
-  const chatDoc =
-    getLatestSnapshotChatDoc(channelId) ||
-    (await dbGetDoc("chats", String(channelId), { silent: true }));
+  const chatDoc = isGroup
+    ? getLatestSnapshotGroupDoc(channelId) ||
+      (await dbGetDoc("groupChats", String(channelId), { silent: true }))
+    : getLatestSnapshotChatDoc(channelId) ||
+      (await dbGetDoc("chats", String(channelId), { silent: true }));
   if (!chatDoc) return;
 
-  const activeLatest =
+  const activeLatestMsg =
     activeChannelSubscribedId === channelLower && activeChannelMessages.length > 0
-      ? String(activeChannelMessages[activeChannelMessages.length - 1]?.sentAt || "")
-      : "";
+      ? activeChannelMessages[activeChannelMessages.length - 1]
+      : null;
+  const activeLatest = String(activeLatestMsg?.createdAt || activeLatestMsg?.sentAt || "");
+  const docLastAt = String(chatDoc.lastSentAt || chatDoc.lastMessageAt || "");
 
   const candidates = [
     new Date().toISOString(),
-    String(chatDoc.lastMessageAt || ""),
+    docLastAt,
     activeLatest,
     String(minWatermark || "")
   ].filter(Boolean);
@@ -9454,7 +9499,7 @@ async function markChannelMessagesAsRead(channelId, minWatermark = "") {
       : "";
   if (
     existingDocReadAt &&
-    (!chatDoc.lastMessageAt || existingDocReadAt >= String(chatDoc.lastMessageAt)) &&
+    (!docLastAt || existingDocReadAt >= docLastAt) &&
     (!activeLatest || existingDocReadAt >= activeLatest) &&
     (!minWatermark || existingDocReadAt >= String(minWatermark))
   ) {
@@ -9462,14 +9507,14 @@ async function markChannelMessagesAsRead(channelId, minWatermark = "") {
   }
 
   // Un-migrated legacy docs cannot pass strict parent-only rules until migrateLegacyChats strips messages[]
-  if ("messages" in chatDoc) {
+  if (!isGroup && "messages" in chatDoc) {
     return;
   }
 
   try {
-    await updateDoc(doc(db, "chats", String(channelId)), {
+    await updateDoc(doc(db, collectionName, String(channelId)), {
       [`lastReadAt.${myKey}`]: watermark,
-      updatedAt: watermark
+      updatedAt: isGroup ? serverTimestamp() : watermark
     });
   } catch (err) {
     console.error(
@@ -10251,6 +10296,9 @@ let activeThreadsUnsubscribe = null;
 let activeThreadsSubscriptionKey = "";
 let latestChatsSnapshotDocs = [];
 let latestChatsSnapshotReady = false;
+let activeGroupThreadsUnsubscribe = null;
+let latestGroupChatDocs = [];
+let isFirstGroupThreadsSnapshot = true;
 let activeChannelSubscribedId = "";
 let activeChannelMessages = [];
 let activeChannelMessagesLoaded = false;
@@ -10264,6 +10312,10 @@ function stopMessengerSubscriptions() {
     activeThreadsUnsubscribe();
     activeThreadsUnsubscribe = null;
   }
+  if (activeGroupThreadsUnsubscribe) {
+    activeGroupThreadsUnsubscribe();
+    activeGroupThreadsUnsubscribe = null;
+  }
   if (activeChatUnsubscribe) {
     activeChatUnsubscribe();
     activeChatUnsubscribe = null;
@@ -10275,6 +10327,8 @@ function stopMessengerSubscriptions() {
   activeChannelLastError = null;
   latestChatsSnapshotDocs = [];
   latestChatsSnapshotReady = false;
+  latestGroupChatDocs = [];
+  isFirstGroupThreadsSnapshot = true;
   optimisticChannelReadAt.clear();
   unreadCountCache.clear();
   isFirstThreadsSnapshot = true;
@@ -10293,6 +10347,106 @@ function getEffectiveMyLastReadAt(chatDoc, myKey) {
 function getLatestSnapshotChatDoc(channelId) {
   const target = String(channelId || "").toLowerCase();
   return latestChatsSnapshotDocs.find((d) => String(d?._id || "").toLowerCase() === target) || null;
+}
+
+function getLatestSnapshotGroupDoc(groupId) {
+  const target = String(groupId || "").toLowerCase();
+  return latestGroupChatDocs.find((d) => String(d?._id || "").toLowerCase() === target) || null;
+}
+
+async function ensureMentorGroupChatSynced(mentorId, options = {}) {
+  const mKey = String(mentorId || "").trim().toLowerCase();
+  if (!mKey) return null;
+  if (currentRole !== "admin" && currentRole !== "mentor") return null;
+  if (currentRole === "mentor" && mKey !== getMyChatKey()) return null;
+
+  const groupId = getGroupChatId(mKey);
+  if (!groupId) return null;
+
+  try {
+    let assignedStudentIds = Array.isArray(options.assignedStudentIds)
+      ? options.assignedStudentIds
+      : null;
+
+    if (!assignedStudentIds) {
+      const assignedChecklists = await dbQuery(
+        "checklists",
+        where("mentorId", "==", mKey),
+        { silent: true }
+      );
+      assignedStudentIds = (assignedChecklists || [])
+        .filter((c) => c && c._id && String(c.mentorId || "").toLowerCase() === mKey)
+        .map((c) => String(c._id).toLowerCase());
+    }
+
+    const existingDoc = await dbGetDoc("groupChats", groupId, { silent: true });
+    const nextMembers = computeSyncedGroupMembers({
+      mentorId: mKey,
+      assignedStudentIds,
+      existingMemberIds: existingDoc?.memberIds || [],
+      removedStudentIds: existingDoc?.removedStudentIds || []
+    });
+
+    const rosterMentor =
+      scopedRosterCache.get(mKey) ||
+      (typeof adminRosterMentors !== "undefined" && Array.isArray(adminRosterMentors)
+        ? adminRosterMentors.find((m) => String(m?._id || "").toLowerCase() === mKey)
+        : null) ||
+      (await dbGetDoc("roster", mKey, { silent: true }));
+    const mentorDisplayName = String(
+      options.mentorName || rosterMentor?.name || currentUserName || mKey
+    ).trim();
+
+    if (!existingDoc) {
+      const nowIso = new Date().toISOString();
+      const payload = {
+        id: groupId,
+        type: "group",
+        title: t("groupDefaultTitle", { name: mentorDisplayName }),
+        mentorId: mKey,
+        adminIds: [mKey],
+        memberIds: nextMembers,
+        removedStudentIds: [],
+        mutedBy: {},
+        lastReadAt: {},
+        lastMessage: "",
+        lastSenderId: "",
+        lastSenderName: "",
+        lastSentAt: "",
+        createdAt: nowIso,
+        updatedAt: serverTimestamp()
+      };
+      await setDoc(doc(db, "groupChats", groupId), payload);
+      const created = { ...payload, _id: groupId };
+      latestGroupChatDocs = [
+        created,
+        ...latestGroupChatDocs.filter((g) => String(g?._id || "").toLowerCase() !== groupId.toLowerCase())
+      ];
+      return created;
+    }
+
+    const prevMembers = Array.isArray(existingDoc.memberIds)
+      ? existingDoc.memberIds.map((id) => String(id || "").toLowerCase())
+      : [];
+    const changed =
+      prevMembers.length !== nextMembers.length ||
+      nextMembers.some((id, idx) => prevMembers[idx] !== id);
+    if (changed) {
+      await updateDoc(doc(db, "groupChats", groupId), {
+        memberIds: nextMembers,
+        updatedAt: serverTimestamp()
+      });
+    }
+    const synced = { ...existingDoc, _id: groupId, memberIds: nextMembers };
+    latestGroupChatDocs = [
+      synced,
+      ...latestGroupChatDocs.filter((g) => String(g?._id || "").toLowerCase() !== groupId.toLowerCase())
+    ];
+    return synced;
+  } catch (err) {
+    console.warn(`[GroupChat] Sync skipped for ${groupId}:`, err?.code || err?.message || err);
+    return null;
+  }
 }
 
 async function computeChannelUnreadInfo(chatDoc, myKey) {
@@ -10436,8 +10590,47 @@ async function startMessengerThreadsSubscription() {
     activeThreadsUnsubscribe();
     activeThreadsUnsubscribe = null;
   }
+  if (activeGroupThreadsUnsubscribe) {
+    activeGroupThreadsUnsubscribe();
+    activeGroupThreadsUnsubscribe = null;
+  }
   activeThreadsSubscriptionKey = nextKey;
   isFirstThreadsSnapshot = true;
+  isFirstGroupThreadsSnapshot = true;
+
+  if (currentRole === "mentor") {
+    ensureMentorGroupChatSynced(myKey);
+  }
+
+  const groupQuery = query(
+    collection(db, "groupChats"),
+    where("memberIds", "array-contains", myKey)
+  );
+  activeGroupThreadsUnsubscribe = onSnapshot(
+    groupQuery,
+    async (snap) => {
+      const nextGroups = [];
+      snap.forEach((docSnap) => {
+        nextGroups.push({ ...docSnap.data(), _id: docSnap.id });
+      });
+      latestGroupChatDocs = nextGroups;
+
+      const showToastOnNew = !isFirstGroupThreadsSnapshot;
+      isFirstGroupThreadsSnapshot = false;
+
+      await refreshMessengerUnreadBadges(showToastOnNew, { useSnapshot: true });
+      const chatModal = document.getElementById("chat-modal");
+      if (chatModal && chatModal.style.display === "flex") {
+        await renderMessengerThreadsList();
+        if (activeChatRecipientId && isGroupChatId(activeChatRecipientId)) {
+          await renderChatMessages();
+        }
+      }
+    },
+    (err) => {
+      console.error("[GroupChat] Group threads listener failed:", err?.code, err?.message, err);
+    }
+  );
 
   const handleSnapshotDocs = async (rawDocs) => {
     const hydrated = await hydrateMissingMentorChatPartners(rawDocs);
@@ -10529,10 +10722,10 @@ function subscribeToActiveChatMessages(channelId, forceResubscribe = false) {
   activeChannelMessagesLoaded = false;
   activeChannelLastError = null;
 
-  const subQuery = query(
-    collection(db, "chats", String(channelId), "messages"),
-    orderBy("sentAt", "asc")
-  );
+  const isGroup = isGroupChatId(channelId);
+  const subQuery = isGroup
+    ? query(collection(db, "groupChats", String(channelId), "messages"), orderBy("createdAt", "asc"))
+    : query(collection(db, "chats", String(channelId), "messages"), orderBy("sentAt", "asc"));
 
   activeChatUnsubscribe = onSnapshot(
     subQuery,
@@ -10551,8 +10744,9 @@ function subscribeToActiveChatMessages(channelId, forceResubscribe = false) {
       const lastOther = [...nextMsgs]
         .reverse()
         .find((m) => String(m.senderId || "").toLowerCase() !== myKey);
-      if (lastOther?.sentAt) {
-        markChannelMessagesAsRead(channelId, lastOther.sentAt).then(() => {
+      const lastOtherTime = lastOther?.createdAt || lastOther?.sentAt || "";
+      if (lastOtherTime) {
+        markChannelMessagesAsRead(channelId, lastOtherTime).then(() => {
           renderMessengerThreadsList();
           refreshMessengerUnreadBadges(false, { useSnapshot: true });
         });
@@ -10560,7 +10754,7 @@ function subscribeToActiveChatMessages(channelId, forceResubscribe = false) {
     },
     (err) => {
       console.error(
-        `[Messenger] onSnapshot(chats/${channelId}/messages) failed:`,
+        `[Messenger] onSnapshot(${isGroup ? "groupChats" : "chats"}/${channelId}/messages) failed:`,
         err?.code || "unknown",
         err?.message || err,
         err
@@ -10785,8 +10979,47 @@ async function buildMessengerThreadsForCurrentUser() {
     }
   }
 
+  if (currentRole === "mentor") {
+    const myGroupId = getGroupChatId(myKey);
+    const hasMyGroup = latestGroupChatDocs.some(
+      (g) => String(g?._id || "").toLowerCase() === myGroupId.toLowerCase()
+    );
+    if (!hasMyGroup) {
+      await ensureMentorGroupChatSynced(myKey);
+    }
+  }
+
+  for (const gDoc of latestGroupChatDocs) {
+    const gId = String(gDoc?._id || "").trim();
+    if (!gId) continue;
+    const gKey = gId.toLowerCase();
+    const gMembers = Array.isArray(gDoc.memberIds) ? gDoc.memberIds : [];
+    const isMember =
+      currentRole === "admin" || gMembers.some((id) => String(id).toLowerCase() === myKey);
+    if (!isMember) continue;
+
+    const unreadInfo = computeGroupUnreadInfo(gDoc, myKey);
+    threadsMap.set(gKey, {
+      isGroup: true,
+      contactId: gId,
+      contactKey: gKey,
+      contactName: gDoc.title || t("groupDefaultTitle", { name: gDoc.mentorId || "" }),
+      roleTag: t("groupChatBadge"),
+      memberCount: gMembers.length,
+      mentorId: String(gDoc.mentorId || "").toLowerCase(),
+      isMuted: unreadInfo.isMuted,
+      lastMessageText: String(gDoc.lastMessage || ""),
+      lastSenderKey: String(gDoc.lastSenderId || "").toLowerCase(),
+      lastSentAt: String(gDoc.lastSentAt || ""),
+      unreadCount: unreadInfo.count,
+      totalMessages: gDoc.lastSentAt ? 1 : 0
+    });
+  }
+
   const threads = Array.from(threadsMap.values());
   threads.sort((a, b) => {
+    if (a.isGroup && !b.isGroup) return -1;
+    if (!a.isGroup && b.isGroup) return 1;
     if (a.unreadCount > 0 && b.unreadCount === 0) return -1;
     if (b.unreadCount > 0 && a.unreadCount === 0) return 1;
     if (a.lastSentAt && b.lastSentAt) return String(b.lastSentAt).localeCompare(String(a.lastSentAt));
@@ -10799,6 +11032,61 @@ async function buildMessengerThreadsForCurrentUser() {
 
   cachedMessengerThreads = threads;
   return threads;
+}
+
+function isGroupChatAuthorizedForCurrentSession(groupId) {
+  if (!groupId || !isGroupChatId(groupId)) return false;
+  const myKey = getMyChatKey();
+  if (!myKey) return false;
+  if (currentRole === "admin") return true;
+  const gDoc = getLatestSnapshotGroupDoc(groupId);
+  if (!gDoc) return false;
+  return (
+    Array.isArray(gDoc.memberIds) &&
+    gDoc.memberIds.some((id) => String(id).toLowerCase() === myKey)
+  );
+}
+
+function computeGroupUnreadInfo(groupDoc, myKey) {
+  const groupId = String(groupDoc?._id || "");
+  const groupLower = groupId.toLowerCase();
+  const myLastReadAt = getEffectiveMyLastReadAt(groupDoc, myKey);
+  const lastSentAt = String(groupDoc?.lastSentAt || "");
+  const lastSenderKey = String(groupDoc?.lastSenderId || "").toLowerCase();
+  const isMuted = isGroupMutedForUser(groupDoc?.mutedBy, myKey);
+
+  if (activeChannelSubscribedId === groupLower && activeChannelMessagesLoaded) {
+    const unreadMsgs = activeChannelMessages.filter((m) => {
+      const sLower = String(m.senderId || "").toLowerCase();
+      if (!sLower || sLower === myKey) return false;
+      const msgTime = String(m.createdAt || m.sentAt || "");
+      return !myLastReadAt || msgTime > myLastReadAt;
+    });
+    const lastU = unreadMsgs[unreadMsgs.length - 1];
+    return {
+      count: unreadMsgs.length,
+      isMuted,
+      latestSig: lastU
+        ? `${groupLower}_${lastU.createdAt || lastU.sentAt || ""}_${lastU.senderId || ""}`
+        : "",
+      latestSenderName: lastU?.senderName || "",
+      latestText: lastU?.text || ""
+    };
+  }
+
+  if (!lastSentAt || !lastSenderKey || lastSenderKey === myKey) {
+    return { count: 0, isMuted, latestSig: "", latestSenderName: "", latestText: "" };
+  }
+  if (myLastReadAt && lastSentAt <= myLastReadAt) {
+    return { count: 0, isMuted, latestSig: "", latestSenderName: "", latestText: "" };
+  }
+  return {
+    count: 1,
+    isMuted,
+    latestSig: `${groupLower}_${lastSentAt}_${lastSenderKey}`,
+    latestSenderName: String(groupDoc?.lastSenderName || lastSenderKey),
+    latestText: String(groupDoc?.lastMessage || "")
+  };
 }
 
 function formatMessengerShortTime(isoStr) {
@@ -10818,7 +11106,11 @@ async function renderMessengerThreadsList() {
   const queryText = (document.getElementById("messenger-search-input")?.value || "").trim().toLowerCase();
   const myKey = getMyChatKey();
 
-  if (activeChatRecipientId && !isMessengerPairAuthorized(currentRole, currentUserId, activeChatRecipientId)) {
+  if (
+    activeChatRecipientId &&
+    !isGroupChatAuthorizedForCurrentSession(activeChatRecipientId) &&
+    !isMessengerPairAuthorized(currentRole, currentUserId, activeChatRecipientId)
+  ) {
     activeChatRecipientId = null;
     activeChatRecipientName = "";
     subscribeToActiveChatMessages(null);
@@ -10859,32 +11151,34 @@ async function renderMessengerThreadsList() {
       const isAdminAvatar = th.contactKey === "admin";
       const snippet = th.lastMessageText
         ? `${th.lastSenderKey === myKey ? t("youPrefix") : ""}${th.lastMessageText}`
-        : t("startConversationSnippet");
+        : th.isGroup
+          ? t("sayHelloSub")
+          : t("startConversationSnippet");
       const timeLabel = formatMessengerShortTime(th.lastSentAt);
 
       return `
         <button
           type="button"
-          class="messenger-thread-item ${isSelected ? "active" : ""} ${isUnread ? "unread" : ""}"
+          class="messenger-thread-item ${isSelected ? "active" : ""} ${isUnread ? "unread" : ""} ${th.isGroup ? "group-thread" : ""}"
           data-thread-id="${escapeHtml(th.contactId)}"
           data-thread-name="${escapeHtml(th.contactName)}"
           data-thread-role="${escapeHtml(th.roleTag)}"
         >
-          <div class="messenger-thread-avatar ${isAdminAvatar ? "admin-avatar" : ""}">
-            ${isAdminAvatar ? "🏛️" : escapeHtml(getInitials(th.contactName))}
-            <span class="messenger-online-dot"></span>
+          <div class="messenger-thread-avatar ${isAdminAvatar ? "admin-avatar" : th.isGroup ? "group-avatar" : ""}">
+            ${isAdminAvatar ? "🏛️" : th.isGroup ? "👥" : escapeHtml(getInitials(th.contactName))}
+            ${th.isGroup ? "" : '<span class="messenger-online-dot"></span>'}
           </div>
           <div class="messenger-thread-body">
-            <span class="messenger-thread-role-pill">${escapeHtml(th.roleTag)}</span>
+            <span class="messenger-thread-role-pill ${th.isGroup ? "group-pill" : ""}">${escapeHtml(th.roleTag)}${th.isGroup ? ` · ${th.memberCount}` : ""}</span>
             <div class="messenger-thread-top">
-              <span class="messenger-thread-name">${escapeHtml(th.contactName)}</span>
+              <span class="messenger-thread-name">${escapeHtml(th.contactName)}${th.isMuted ? `<span class="messenger-muted-icon" title="${escapeHtml(t("groupMutedToastTitle"))}">🔕</span>` : ""}</span>
               <span class="messenger-thread-time">${escapeHtml(timeLabel)}</span>
             </div>
             <div class="messenger-thread-bottom">
               <span class="messenger-thread-snippet">${escapeHtml(snippet)}</span>
               ${
                 isUnread
-                  ? `<span class="messenger-thread-unread-pill">${th.unreadCount > 99 ? "99+" : th.unreadCount}</span>`
+                  ? `<span class="messenger-thread-unread-pill ${th.isMuted ? "muted-unread" : ""}">${th.isMuted ? "🔕" : th.unreadCount > 99 ? "99+" : th.unreadCount}</span>`
                   : ""
               }
             </div>
@@ -10910,6 +11204,21 @@ document.getElementById("messenger-search-input")?.addEventListener("input", () 
 
 let selectConversationSeq = 0;
 
+function syncGroupHeaderControls() {
+  const actionsEl = document.getElementById("group-chat-header-actions");
+  const muteBtn = document.getElementById("btn-group-mute-toggle");
+  const isGroup = isGroupChatId(activeChatRecipientId);
+  if (actionsEl) {
+    actionsEl.style.display = isGroup ? "flex" : "none";
+  }
+  if (isGroup && muteBtn) {
+    const gDoc = getLatestSnapshotGroupDoc(activeChatRecipientId);
+    const muted = isGroupMutedForUser(gDoc?.mutedBy, getMyChatKey());
+    muteBtn.classList.toggle("is-muted", muted);
+    muteBtn.textContent = muted ? t("groupUnmuteBtn") : t("groupMuteBtn");
+  }
+}
+
 async function selectMessengerConversation(
   recipientId,
   recipientName,
@@ -10919,14 +11228,20 @@ async function selectMessengerConversation(
 ) {
   if (!recipientId) return false;
   const seq = ++selectConversationSeq;
+  const isGroup = isGroupChatId(recipientId);
 
   const allRoster = await loadScopedRosterDocsForCurrentUser();
   if (seq !== selectConversationSeq) return false;
-  if (!isMessengerPairAuthorized(currentRole, currentUserId, recipientId, allRoster)) {
+  const isAuthorized = isGroup
+    ? isGroupChatAuthorizedForCurrentSession(recipientId)
+    : isMessengerPairAuthorized(currentRole, currentUserId, recipientId, allRoster);
+
+  if (!isAuthorized) {
     activeChatRecipientId = null;
     activeChatRecipientName = "";
     subscribeToActiveChatMessages(null);
     syncMessengerRoleChromeAndComposer(false);
+    syncGroupHeaderControls();
     await renderChatMessages();
     showToast(
       t("toastAccessRestrictedTitle"),
@@ -10940,10 +11255,14 @@ async function selectMessengerConversation(
     return false;
   }
 
+  const groupDoc = isGroup ? getLatestSnapshotGroupDoc(recipientId) : null;
   activeChatRecipientId = recipientId;
-  activeChatRecipientName = recipientName || recipientId;
-  activeChatRecipientRoleLabel = roleLabel || t("directMessageRole");
+  activeChatRecipientName = (isGroup ? groupDoc?.title : recipientName) || recipientName || recipientId;
+  activeChatRecipientRoleLabel = isGroup
+    ? `${t("groupChatBadge")} · ${t("groupMembersCountLabel", { count: Array.isArray(groupDoc?.memberIds) ? groupDoc.memberIds.length : 0 })}`
+    : roleLabel || t("directMessageRole");
   syncMessengerRoleChromeAndComposer(true);
+  syncGroupHeaderControls();
 
   const drawerCard = document.getElementById("messenger-drawer");
   const titleEl = document.getElementById("chat-modal-recipient");
@@ -10954,8 +11273,9 @@ async function selectMessengerConversation(
   if (titleEl) titleEl.textContent = activeChatRecipientName;
   if (roleEl) roleEl.textContent = activeChatRecipientRoleLabel;
   if (avatarEl) {
-    avatarEl.textContent =
-      String(recipientId).toLowerCase() === "admin"
+    avatarEl.textContent = isGroup
+      ? "👥"
+      : String(recipientId).toLowerCase() === "admin"
         ? "🏛️"
         : getInitials(activeChatRecipientName);
   }
@@ -10990,7 +11310,7 @@ async function selectMessengerConversation(
   }
 
   const senderKey = getMyChatKey();
-  const channelId = getChatChannelId(senderKey, activeChatRecipientId);
+  const channelId = isGroup ? String(recipientId) : getChatChannelId(senderKey, activeChatRecipientId);
   subscribeToActiveChatMessages(channelId);
   await markChannelMessagesAsRead(channelId);
   if (seq !== selectConversationSeq) return false;
@@ -11166,7 +11486,12 @@ document.getElementById("messenger-mark-all-read")?.addEventListener("click", as
 async function renderChatMessages() {
   const listEl = document.getElementById("chat-messages-list");
   if (!listEl) return;
-  if (!activeChatRecipientId || !isMessengerPairAuthorized(currentRole, currentUserId, activeChatRecipientId)) {
+  const isGroup = isGroupChatId(activeChatRecipientId);
+  const isAuthorized = isGroup
+    ? isGroupChatAuthorizedForCurrentSession(activeChatRecipientId)
+    : isMessengerPairAuthorized(currentRole, currentUserId, activeChatRecipientId);
+
+  if (!activeChatRecipientId || !isAuthorized) {
     const hintText =
       currentRole === "student"
         ? currentStudentMentorId
@@ -11186,8 +11511,11 @@ async function renderChatMessages() {
     return;
   }
 
+  syncGroupHeaderControls();
   const senderKey = getMyChatKey();
-  const channelId = getChatChannelId(senderKey, activeChatRecipientId);
+  const channelId = isGroup
+    ? String(activeChatRecipientId)
+    : getChatChannelId(senderKey, activeChatRecipientId);
   subscribeToActiveChatMessages(channelId);
 
   if (activeChannelLastError) {
@@ -11217,7 +11545,7 @@ async function renderChatMessages() {
   }
 
   let messages = [...activeChannelMessages];
-  if (messages.length === 0) {
+  if (!isGroup && messages.length === 0) {
     const parentDoc = getLatestSnapshotChatDoc(channelId);
     if (Array.isArray(parentDoc?.messages) && parentDoc.messages.length > 0) {
       messages = [...parentDoc.messages].sort((a, b) =>
@@ -11243,11 +11571,25 @@ async function renderChatMessages() {
 
   listEl.innerHTML = messages
     .map((m) => {
+      if (isGroup && String(m.senderRole || "").toLowerCase() === "system") {
+        return `<div class="chat-system-notice">${escapeHtml(m.text)}</div>`;
+      }
       const isMine = String(m.senderId).toLowerCase() === String(senderKey).toLowerCase();
-      const stamp = m.sentAt ? m.sentAt.slice(5, 16).replace("T", " ") : "";
+      const rawStamp = m.createdAt || m.sentAt || "";
+      const stamp = rawStamp ? rawStamp.slice(5, 16).replace("T", " ") : "";
       const senderLabel = isMine ? t("youLabel") : m.senderName || m.senderId;
+      const isMentorSender = isGroup && !isMine && String(m.senderRole || "").toLowerCase() === "mentor";
+      const senderHeaderHtml =
+        isGroup && !isMine
+          ? `<div class="chat-sender-header"><span>${escapeHtml(m.senderName || m.senderId)}</span>${
+              isMentorSender
+                ? `<span class="chat-sender-role-badge mentor">${escapeHtml(t("mentorRoleLabelShort"))}</span>`
+                : ""
+            }</div>`
+          : "";
       return `
         <div class="chat-bubble-row ${isMine ? "mine" : "theirs"}">
+          ${senderHeaderHtml}
           <div class="chat-bubble-pill">${escapeHtml(m.text)}</div>
           <span class="chat-bubble-meta">${escapeHtml(senderLabel)} · ${escapeHtml(stamp)}</span>
         </div>
@@ -11265,15 +11607,21 @@ document.getElementById("chat-input-form")?.addEventListener("submit", async (e)
   const text = (inputEl?.value || "").trim();
   if (!text || !activeChatRecipientId) return;
 
-  if (!isMessengerPairAuthorized(currentRole, currentUserId, activeChatRecipientId)) {
+  const isGroup = isGroupChatId(activeChatRecipientId);
+  const isAuthorized = isGroup
+    ? isGroupChatAuthorizedForCurrentSession(activeChatRecipientId)
+    : isMessengerPairAuthorized(currentRole, currentUserId, activeChatRecipientId);
+
+  if (!isAuthorized) {
     showToast(t("toastAccessRestrictedTitle"), t("toastNotAuthorizedToMessageUser"), "error");
     return;
   }
 
   const senderKey = String(currentRole === "admin" ? "admin" : currentUserId || "").toLowerCase();
   const recipientKey = String(activeChatRecipientId || "").toLowerCase();
-  const channelId = getChatChannelId(senderKey, recipientKey);
+  const channelId = isGroup ? String(activeChatRecipientId) : getChatChannelId(senderKey, recipientKey);
   const nowIso = new Date().toISOString();
+  const senderDisplayName = currentRole === "admin" ? t("internationalOfficeName") : currentUserName || senderKey;
 
   const performSendChatMessage = async () => {
     if (sendBtn) sendBtn.disabled = true;
@@ -11283,46 +11631,67 @@ document.getElementById("chat-input-form")?.addEventListener("submit", async (e)
       }
 
       const batch = writeBatch(db);
-      const msgRef = doc(collection(db, "chats", channelId, "messages"));
-      batch.set(msgRef, {
-        senderId: senderKey,
-        senderName: currentRole === "admin" ? t("internationalOfficeName") : currentUserName,
-        recipientId: recipientKey,
-        recipientName: activeChatRecipientName,
-        text,
-        sentAt: nowIso
-      });
-
-      const parentRef = doc(db, "chats", channelId);
-      const existingParent = getLatestSnapshotChatDoc(channelId) ||
-        (await dbGetDoc("chats", channelId, { silent: true }).catch(() => null));
-
-      if (existingParent && !("messages" in existingParent)) {
-        batch.update(parentRef, {
-          lastMessageText: text,
+      if (isGroup) {
+        const msgRef = doc(collection(db, "groupChats", channelId, "messages"));
+        batch.set(msgRef, {
+          senderId: senderKey,
+          senderName: senderDisplayName,
+          senderRole: currentRole || "student",
+          text,
+          createdAt: nowIso
+        });
+        batch.update(doc(db, "groupChats", channelId), {
+          lastMessage: text,
           lastSenderId: senderKey,
-          lastMessageAt: nowIso,
-          updatedAt: nowIso,
+          lastSenderName: senderDisplayName,
+          lastSentAt: nowIso,
+          updatedAt: serverTimestamp(),
           [`lastReadAt.${senderKey}`]: nowIso
         });
       } else {
-        const existingLastRead =
-          existingParent?.lastReadAt && typeof existingParent.lastReadAt === "object"
-            ? existingParent.lastReadAt
-            : {};
-        batch.set(parentRef, {
-          participants: Array.isArray(existingParent?.participants) && existingParent.participants.length === 2
-            ? existingParent.participants
-            : [senderKey, recipientKey].sort(),
-          lastMessageText: text,
-          lastSenderId: senderKey,
-          lastMessageAt: nowIso,
-          updatedAt: nowIso,
-          lastReadAt: {
-            ...existingLastRead,
-            [senderKey]: nowIso
-          }
+        const msgRef = doc(collection(db, "chats", channelId, "messages"));
+        batch.set(msgRef, {
+          senderId: senderKey,
+          senderName: senderDisplayName,
+          recipientId: recipientKey,
+          recipientName: activeChatRecipientName,
+          text,
+          sentAt: nowIso
         });
+
+        const parentRef = doc(db, "chats", channelId);
+        const existingParent =
+          getLatestSnapshotChatDoc(channelId) ||
+          (await dbGetDoc("chats", channelId, { silent: true }).catch(() => null));
+
+        if (existingParent && !("messages" in existingParent)) {
+          batch.update(parentRef, {
+            lastMessageText: text,
+            lastSenderId: senderKey,
+            lastMessageAt: nowIso,
+            updatedAt: nowIso,
+            [`lastReadAt.${senderKey}`]: nowIso
+          });
+        } else {
+          const existingLastRead =
+            existingParent?.lastReadAt && typeof existingParent.lastReadAt === "object"
+              ? existingParent.lastReadAt
+              : {};
+          batch.set(parentRef, {
+            participants:
+              Array.isArray(existingParent?.participants) && existingParent.participants.length === 2
+                ? existingParent.participants
+                : [senderKey, recipientKey].sort(),
+            lastMessageText: text,
+            lastSenderId: senderKey,
+            lastMessageAt: nowIso,
+            updatedAt: nowIso,
+            lastReadAt: {
+              ...existingLastRead,
+              [senderKey]: nowIso
+            }
+          });
+        }
       }
 
       optimisticChannelReadAt.set(channelId.toLowerCase(), nowIso);
@@ -11409,6 +11778,37 @@ async function refreshMessengerUnreadBadges(showToastOnNew = false, options = {}
     }
   }
 
+  for (const gDoc of latestGroupChatDocs) {
+    const gId = String(gDoc?._id || "");
+    const gMembers = Array.isArray(gDoc?.memberIds) ? gDoc.memberIds : [];
+    const isMember =
+      currentRole === "admin" || gMembers.some((id) => String(id).toLowerCase() === myKey);
+    if (!gId || !isMember) continue;
+
+    const gInfo = computeGroupUnreadInfo(gDoc, myKey);
+    if (gInfo.count > 0) {
+      if (!gInfo.isMuted) {
+        unreadCount += gInfo.count;
+        if (showToastOnNew && gInfo.latestSig && !knownUnreadMsgSignatures.has(gInfo.latestSig)) {
+          const chatModal = document.getElementById("chat-modal");
+          const isChatOpenWithGroup =
+            chatModal?.style.display === "flex" &&
+            String(activeChatRecipientId || "").toLowerCase() === gId.toLowerCase();
+          if (!isChatOpenWithGroup) {
+            showToast(
+              `👥 ${gDoc.title || t("groupChatBadge")}`,
+              `${gInfo.latestSenderName ? `${gInfo.latestSenderName}: ` : ""}${gInfo.latestText || t("newMessageInMessenger")}`,
+              "info"
+            );
+          }
+        }
+      }
+      if (gInfo.latestSig) {
+        knownUnreadMsgSignatures.add(gInfo.latestSig);
+      }
+    }
+  }
+
   const badgeLabel = unreadCount > 99 ? "99+" : String(unreadCount);
   [navBadge, fabBadge].forEach((badgeEl) => {
     if (!badgeEl) return;
@@ -11429,6 +11829,315 @@ async function refreshMessengerUnreadBadges(showToastOnNew = false, options = {}
     mentorAdminDot.style.display = currentRole === "mentor" && unreadFromAdmin > 0 ? "inline-block" : "none";
   }
 }
+
+// ============================================================
+// 8A. MENTOR GROUP CHAT MUTE & MEMBERS MODALS
+// ============================================================
+function openGroupMuteModal({ skipHistory = false } = {}) {
+  const modal = document.getElementById("group-mute-modal");
+  if (!modal || !isGroupChatId(activeChatRecipientId)) return;
+  const gDoc = getLatestSnapshotGroupDoc(activeChatRecipientId);
+  const myKey = getMyChatKey();
+  const muted = isGroupMutedForUser(gDoc?.mutedBy, myKey);
+  const unmuteBtn = document.getElementById("btn-group-unmute-confirm");
+  if (unmuteBtn) {
+    unmuteBtn.style.display = muted ? "block" : "none";
+  }
+  modal.style.display = "flex";
+  if (!skipHistory && typeof navHistory !== "undefined") {
+    navHistory.pushModal("group-mute");
+  }
+}
+
+function closeGroupMuteModal(options = {}) {
+  const { fromPopState = false } = options;
+  const modal = document.getElementById("group-mute-modal");
+  if (modal) modal.style.display = "none";
+  if (!fromPopState && typeof navHistory !== "undefined") {
+    navHistory.popModal("group-mute");
+  }
+}
+
+async function applyGroupMuteSetting(durationKey) {
+  if (!isGroupChatId(activeChatRecipientId)) return;
+  const myKey = getMyChatKey();
+  if (!myKey) return;
+  const groupId = String(activeChatRecipientId);
+  const muteVal = durationKey === "unmute" ? null : getMuteExpiryValue(durationKey);
+
+  try {
+    await updateDoc(doc(db, "groupChats", groupId), {
+      [`mutedBy.${myKey}`]: muteVal
+    });
+    const gDoc = getLatestSnapshotGroupDoc(groupId);
+    if (gDoc) {
+      gDoc.mutedBy = { ...(gDoc.mutedBy || {}), [myKey]: muteVal };
+    }
+    syncGroupHeaderControls();
+    await renderMessengerThreadsList();
+    await refreshMessengerUnreadBadges(false, { useSnapshot: true });
+    closeGroupMuteModal();
+    const durationLabelMap = {
+      "1h": t("groupMute1h"),
+      "8h": t("groupMute8h"),
+      "24h": t("groupMute24h"),
+      forever: t("groupMuteForever")
+    };
+    showToast(
+      muteVal ? t("groupMutedToastTitle") : t("groupUnmutedToastTitle"),
+      muteVal
+        ? t("groupMutedToastMsg", { label: durationLabelMap[durationKey] || durationKey })
+        : t("groupUnmutedToastMsg"),
+      "success"
+    );
+  } catch (err) {
+    console.error("[GroupChat] Mute update failed:", err);
+    showToast(t("syncErrorTitle"), err?.message || "Failed to update mute setting", "error");
+  }
+}
+
+function openGroupMembersModal({ skipHistory = false } = {}) {
+  const modal = document.getElementById("group-members-modal");
+  if (!modal || !isGroupChatId(activeChatRecipientId)) return;
+  renderGroupMembersModalContent();
+  modal.style.display = "flex";
+  if (!skipHistory && typeof navHistory !== "undefined") {
+    navHistory.pushModal("group-members");
+  }
+}
+
+function closeGroupMembersModal(options = {}) {
+  const { fromPopState = false } = options;
+  const modal = document.getElementById("group-members-modal");
+  if (modal) modal.style.display = "none";
+  if (!fromPopState && typeof navHistory !== "undefined") {
+    navHistory.popModal("group-members");
+  }
+}
+
+async function renderGroupMembersModalContent() {
+  if (!isGroupChatId(activeChatRecipientId)) return;
+  const gDoc = getLatestSnapshotGroupDoc(activeChatRecipientId);
+  if (!gDoc) return;
+
+  const myKey = getMyChatKey();
+  const isGroupAdmin =
+    currentRole === "admin" ||
+    myKey === String(gDoc.mentorId || "").toLowerCase();
+  const memberIds = Array.isArray(gDoc.memberIds) ? gDoc.memberIds : [];
+
+  const titleEl = document.getElementById("group-members-group-title");
+  const subtitleEl = document.getElementById("group-members-count-text");
+  const addSection = document.getElementById("group-admin-add-section");
+  const selectEl = document.getElementById("group-add-student-select");
+  const listEl = document.getElementById("group-members-list");
+  const muteShortcut = document.getElementById("btn-group-members-mute-toggle");
+
+  if (titleEl) titleEl.textContent = gDoc.title || t("groupMembersModalTitle");
+  if (subtitleEl) subtitleEl.textContent = t("groupMembersCountLabel", { count: memberIds.length });
+  if (muteShortcut) {
+    const muted = isGroupMutedForUser(gDoc.mutedBy, myKey);
+    muteShortcut.classList.toggle("is-muted", muted);
+    muteShortcut.textContent = muted ? t("groupUnmuteBtn") : t("groupMuteBtn");
+  }
+
+  await loadScopedRosterDocsForCurrentUser();
+  const memberLowerSet = new Set(memberIds.map((id) => String(id).toLowerCase()));
+
+  if (addSection) {
+    addSection.style.display = isGroupAdmin ? "block" : "none";
+  }
+  if (isGroupAdmin && selectEl) {
+    let rosterStudents = Array.from(scopedRosterCache.values()).filter(
+      (r) => String(r?.role || "").toLowerCase() === "student"
+    );
+    if (rosterStudents.length === 0 && currentRole === "admin") {
+      const snapStudents = await dbQuery("roster", where("role", "==", "student"), { silent: true });
+      rosterStudents = snapStudents || [];
+    }
+    const candidates = rosterStudents
+      .filter((s) => !memberLowerSet.has(String(s._id || "").toLowerCase()))
+      .sort((a, b) => String(a.name || a._id).localeCompare(String(b.name || b._id)));
+
+    selectEl.innerHTML =
+      `<option value="">${escapeHtml(t("groupAddStudentPlaceholder"))}</option>` +
+      candidates
+        .map(
+          (s) =>
+            `<option value="${escapeHtml(String(s._id).toLowerCase())}">${escapeHtml(s.name || s._id)} (${escapeHtml(s._id)})</option>`
+        )
+        .join("");
+  }
+
+  if (listEl) {
+    listEl.innerHTML = memberIds
+      .map((mId) => {
+        const mKey = String(mId).toLowerCase();
+        const rDoc = scopedRosterCache.get(mKey);
+        const displayName = rDoc?.name || (mKey === myKey ? currentUserName : mId) || mId;
+        const isMentor = mKey === String(gDoc.mentorId || "").toLowerCase();
+        const isSelf = mKey === myKey;
+        return `
+          <div class="group-member-row">
+            <div class="group-member-info">
+              <div class="group-member-name">
+                ${escapeHtml(displayName)}${isSelf ? ` <span style="color:#64748b;font-weight:500;">(${escapeHtml(t("youLabel"))})</span>` : ""}
+                ${isMentor ? `<span class="chat-sender-role-badge mentor">${escapeHtml(t("mentorRoleLabelShort"))}</span>` : ""}
+              </div>
+              <div class="group-member-id">${escapeHtml(mKey)}</div>
+            </div>
+            ${
+              isGroupAdmin && !isMentor
+                ? `<button type="button" class="btn-group-member-remove" data-remove-group-member="${escapeHtml(mKey)}" data-remove-member-name="${escapeHtml(displayName)}">${escapeHtml(t("groupRemoveBtn"))}</button>`
+                : ""
+            }
+          </div>
+        `;
+      })
+      .join("");
+
+    listEl.querySelectorAll("[data-remove-group-member]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const targetId = btn.getAttribute("data-remove-group-member");
+        const targetName = btn.getAttribute("data-remove-member-name") || targetId;
+        await removeStudentFromGroupChat(String(activeChatRecipientId), targetId, targetName);
+      });
+    });
+  }
+}
+
+async function addStudentToGroupChat(groupId, studentId, studentName) {
+  const gDoc = getLatestSnapshotGroupDoc(groupId);
+  if (!gDoc || !studentId) return;
+  const sKey = String(studentId).trim().toLowerCase();
+  const prevMembers = Array.isArray(gDoc.memberIds) ? gDoc.memberIds.map((x) => String(x).toLowerCase()) : [];
+  if (prevMembers.includes(sKey)) return;
+
+  const nextMembers = [...prevMembers, sKey];
+  const nextRemoved = (Array.isArray(gDoc.removedStudentIds) ? gDoc.removedStudentIds : []).filter(
+    (x) => String(x).toLowerCase() !== sKey
+  );
+  const nowIso = new Date().toISOString();
+  const actorName = currentUserName || currentUserId || "Mentor";
+  const noticeText = t("groupSystemAddedMsg", { mentor: actorName, student: studentName || sKey });
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, "groupChats", groupId), {
+      memberIds: nextMembers,
+      removedStudentIds: nextRemoved,
+      lastMessage: noticeText,
+      lastSenderId: getMyChatKey(),
+      lastSenderName: actorName,
+      lastSentAt: nowIso,
+      updatedAt: serverTimestamp()
+    });
+    batch.set(doc(collection(db, "groupChats", groupId, "messages")), {
+      senderId: getMyChatKey(),
+      senderName: actorName,
+      senderRole: "system",
+      text: noticeText,
+      createdAt: nowIso
+    });
+    await batch.commit();
+    await renderGroupMembersModalContent();
+  } catch (err) {
+    console.error("[GroupChat] Add student failed:", err);
+    showToast(t("syncErrorTitle"), err?.message || "Failed to add student", "error");
+  }
+}
+
+async function removeStudentFromGroupChat(groupId, studentId, studentName) {
+  const gDoc = getLatestSnapshotGroupDoc(groupId);
+  if (!gDoc || !studentId) return;
+  const sKey = String(studentId).trim().toLowerCase();
+  if (sKey === String(gDoc.mentorId || "").toLowerCase()) return;
+  if (!confirm(t("groupConfirmRemoveMsg", { name: studentName || sKey }))) return;
+
+  const nextMembers = (Array.isArray(gDoc.memberIds) ? gDoc.memberIds : []).filter(
+    (x) => String(x).toLowerCase() !== sKey
+  );
+  const nextRemoved = Array.from(
+    new Set([
+      ...(Array.isArray(gDoc.removedStudentIds) ? gDoc.removedStudentIds : []).map((x) =>
+        String(x).toLowerCase()
+      ),
+      sKey
+    ])
+  );
+  const nowIso = new Date().toISOString();
+  const actorName = currentUserName || currentUserId || "Mentor";
+  const noticeText = t("groupSystemRemovedMsg", { student: studentName || sKey });
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, "groupChats", groupId), {
+      memberIds: nextMembers,
+      removedStudentIds: nextRemoved,
+      lastMessage: noticeText,
+      lastSenderId: getMyChatKey(),
+      lastSenderName: actorName,
+      lastSentAt: nowIso,
+      updatedAt: serverTimestamp()
+    });
+    batch.set(doc(collection(db, "groupChats", groupId, "messages")), {
+      senderId: getMyChatKey(),
+      senderName: actorName,
+      senderRole: "system",
+      text: noticeText,
+      createdAt: nowIso
+    });
+    await batch.commit();
+    await renderGroupMembersModalContent();
+  } catch (err) {
+    console.error("[GroupChat] Remove student failed:", err);
+    showToast(t("syncErrorTitle"), err?.message || "Failed to remove student", "error");
+  }
+}
+
+document.getElementById("btn-group-mute-toggle")?.addEventListener("click", () => {
+  openGroupMuteModal();
+});
+document.getElementById("btn-group-members")?.addEventListener("click", () => {
+  openGroupMembersModal();
+});
+document.getElementById("btn-group-members-mute-toggle")?.addEventListener("click", () => {
+  closeGroupMembersModal();
+  openGroupMuteModal();
+});
+document.getElementById("group-mute-modal-close")?.addEventListener("click", () => {
+  closeGroupMuteModal();
+});
+document.getElementById("group-mute-cancel-btn")?.addEventListener("click", () => {
+  closeGroupMuteModal();
+});
+document.getElementById("group-members-modal-close")?.addEventListener("click", () => {
+  closeGroupMembersModal();
+});
+document.getElementById("group-members-close-btn")?.addEventListener("click", () => {
+  closeGroupMembersModal();
+});
+document.getElementById("group-mute-modal")?.addEventListener("click", (e) => {
+  if (e.target.id === "group-mute-modal") closeGroupMuteModal();
+});
+document.getElementById("group-members-modal")?.addEventListener("click", (e) => {
+  if (e.target.id === "group-members-modal") closeGroupMembersModal();
+});
+document.querySelectorAll("[data-mute-duration]").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    await applyGroupMuteSetting(btn.getAttribute("data-mute-duration"));
+  });
+});
+document.getElementById("btn-group-unmute-confirm")?.addEventListener("click", async () => {
+  await applyGroupMuteSetting("unmute");
+});
+document.getElementById("btn-group-add-student")?.addEventListener("click", async () => {
+  const selectEl = document.getElementById("group-add-student-select");
+  const sId = String(selectEl?.value || "").trim().toLowerCase();
+  if (!sId || !isGroupChatId(activeChatRecipientId)) return;
+  const sName = selectEl.options[selectEl.selectedIndex]?.textContent?.split(" (")[0] || sId;
+  await addStudentToGroupChat(String(activeChatRecipientId), sId, sName);
+});
 
 // Unified Notification Refresh Helper (Refreshes System A Bell + System B Messenger Badges)
 async function refreshBellNotifications(showToastOnNew = false) {

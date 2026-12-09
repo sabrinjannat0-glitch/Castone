@@ -12,7 +12,7 @@
   <link rel="manifest" href="manifest.json" />
   <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
   <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
-  <link rel="stylesheet" href="style.css?v=20261209" />
+  <link rel="stylesheet" href="style.css?v=20261209d" />
 </head>
 <body>
 
@@ -1188,7 +1188,13 @@
               <span id="chat-modal-role" data-i18n="chooseContactToChatSub">Choose a contact on the left to start chatting</span>
             </div>
           </div>
-          <button type="button" class="modal-close-btn" id="chat-modal-close" aria-label="Close Messenger" data-i18n-aria-label="closeMessengerAria">&times;</button>
+          <div class="messenger-chat-header-actions" style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
+            <div id="group-chat-header-actions" style="display: none; align-items: center; gap: 6px;">
+              <button type="button" class="btn-group-header-action" id="btn-group-mute-toggle" data-i18n="groupMuteBtn">🔔 Mute</button>
+              <button type="button" class="btn-group-header-action" id="btn-group-members" data-i18n="groupMembersBtn">👥 Members</button>
+            </div>
+            <button type="button" class="modal-close-btn" id="chat-modal-close" aria-label="Close Messenger" data-i18n-aria-label="closeMessengerAria">&times;</button>
+          </div>
         </div>
 
         <div class="chat-window">
@@ -1204,6 +1210,63 @@
             <button type="submit" class="btn-primary-action messenger-send-btn" id="chat-send-btn" data-i18n="sendBtn">Send ➤</button>
           </form>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 1b. GROUP CHAT MUTE PICKER MODAL -->
+  <div id="group-mute-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="group-mute-modal-title" style="display: none;">
+    <div class="modal-card" style="max-width: 400px;">
+      <div class="modal-header">
+        <h3 id="group-mute-modal-title" data-i18n="groupMuteModalTitle">Mute Group Notifications</h3>
+        <button type="button" class="modal-close-btn" id="group-mute-modal-close" aria-label="Close" data-i18n-aria-label="closeBtn">&times;</button>
+      </div>
+      <div class="modal-body" style="padding: 18px 22px;">
+        <p style="margin: 0 0 14px; font-size: 13px; color: #475569;" data-i18n="groupMuteModalSub">Choose how long to mute notifications for this group chat:</p>
+        <div class="group-mute-options-list">
+          <button type="button" class="group-mute-option-btn" data-mute-duration="1h" data-i18n="groupMute1h">For 1 hour</button>
+          <button type="button" class="group-mute-option-btn" data-mute-duration="8h" data-i18n="groupMute8h">For 8 hours</button>
+          <button type="button" class="group-mute-option-btn" data-mute-duration="24h" data-i18n="groupMute24h">For 24 hours</button>
+          <button type="button" class="group-mute-option-btn" data-mute-duration="forever" data-i18n="groupMuteForever">Until I turn it back on</button>
+          <button type="button" class="group-mute-option-btn unmute-btn" id="btn-group-unmute-confirm" style="display: none;" data-i18n="groupUnmuteAction">🔔 Unmute notifications</button>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="modal-btn" id="group-mute-cancel-btn" data-i18n="cancelBtn">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 1c. GROUP CHAT INFO & MANAGE MEMBERS MODAL -->
+  <div id="group-members-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="group-members-modal-title" style="display: none;">
+    <div class="modal-card" style="max-width: 520px;">
+      <div class="modal-header">
+        <h3 id="group-members-modal-title" data-i18n="groupMembersModalTitle">Group Info &amp; Members</h3>
+        <button type="button" class="modal-close-btn" id="group-members-modal-close" aria-label="Close" data-i18n-aria-label="closeBtn">&times;</button>
+      </div>
+      <div class="modal-body" style="padding: 18px 22px;">
+        <div class="group-info-summary-bar">
+          <div>
+            <strong id="group-members-group-title" style="font-size: 15px; color: #0f172a;">Mentorship Group</strong>
+            <div id="group-members-count-text" style="font-size: 12.5px; color: #64748b; margin-top: 2px;">0 members</div>
+          </div>
+          <button type="button" class="btn-group-header-action" id="btn-group-members-mute-toggle" data-i18n="groupMuteBtn">🔔 Mute</button>
+        </div>
+
+        <div id="group-admin-add-section" style="display: none; margin: 14px 0; padding: 12px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px;">
+          <label class="auth-input-label" for="group-add-student-select" data-i18n="groupAddStudentLabel" style="margin-bottom: 6px; display: block;">Add Student to Group</label>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <select id="group-add-student-select" class="auth-input" style="flex: 1; min-width: 190px; min-height: 40px;">
+              <option value="" data-i18n="groupAddStudentPlaceholder">Select or search a student...</option>
+            </select>
+            <button type="button" class="btn-primary-action" id="btn-group-add-student" data-i18n="groupAddStudentBtn" style="min-height: 40px;">+ Add Student</button>
+          </div>
+        </div>
+
+        <div id="group-members-list" class="group-members-list"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="modal-btn" id="group-members-close-btn" data-i18n="closeBtn">Close</button>
       </div>
     </div>
   </div>
@@ -1682,6 +1745,6 @@
   </div>
 
   <!-- Scripts -->
-  <script type="module" src="app.js?v=20261209c"></script>
+  <script type="module" src="app.js?v=20261209d"></script>
 </body>
 </html>

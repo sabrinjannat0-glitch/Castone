@@ -356,6 +356,82 @@ service cloud.firestore {
       }
     }
 
+    // 5b. groupChats/{groupId} and messages subcollection (Mentor Group Chats):
+    // - Only users in memberIds (or admin) can read the group doc and read/send messages
+    // - Any member can update their own mutedBy.<personId> and lastReadAt.<personId>
+    // - Only the group's mentorId (in adminIds) or admin can update memberIds, removedStudentIds, or title
+    match /groupChats/{groupId} {
+      function isGroupMember(data) {
+        return isAdmin()
+          || (isKsuLocal() && 'memberIds' in data && data.memberIds is list && personId() in data.memberIds);
+      }
+
+      function isGroupMentorAdmin(data) {
+        return isAdmin()
+          || (isMentor() && data.mentorId == personId() && 'adminIds' in data && data.adminIds is list && personId() in data.adminIds);
+      }
+
+      function groupDocData() {
+        return get(/databases/$(database)/documents/groupChats/$(groupId)).data;
+      }
+
+      allow get: if resource == null || isGroupMember(resource.data);
+      allow list: if isAdmin() || (isKsuLocal() && personId() in resource.data.memberIds);
+
+      allow create: if isAdmin()
+        || (
+          isMentor()
+          && request.resource.data.mentorId == personId()
+          && 'adminIds' in request.resource.data
+          && request.resource.data.adminIds is list
+          && personId() in request.resource.data.adminIds
+          && 'memberIds' in request.resource.data
+          && request.resource.data.memberIds is list
+          && personId() in request.resource.data.memberIds
+        );
+
+      allow update: if isGroupMentorAdmin(resource.data)
+        || (
+          isGroupMember(resource.data)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'mutedBy',
+            'lastReadAt',
+            'lastMessage',
+            'lastSenderId',
+            'lastSenderName',
+            'lastSentAt',
+            'updatedAt'
+          ])
+          && (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['mutedBy'])
+            || !('mutedBy' in resource.data)
+            || !(resource.data.mutedBy is map)
+            || request.resource.data.mutedBy.diff(resource.data.mutedBy).affectedKeys().hasOnly([personId()])
+          )
+          && (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastReadAt'])
+            || !('lastReadAt' in resource.data)
+            || !(resource.data.lastReadAt is map)
+            || request.resource.data.lastReadAt.diff(resource.data.lastReadAt).affectedKeys().hasOnly([personId()])
+          )
+        );
+
+      allow delete: if isAdmin();
+
+      match /messages/{messageId} {
+        allow get, list: if isGroupMember(groupDocData());
+
+        allow create: if isGroupMember(groupDocData())
+          && (
+            request.resource.data.senderId == personId()
+            || (isGroupMentorAdmin(groupDocData()) && request.resource.data.senderRole == 'system')
+          );
+
+        allow update: if false;
+        allow delete: if isAdmin();
+      }
+    }
+
     // 6. urgentWarnings/{warningId}:
     // - Admin: create, read, update, delete
     // - Student/Mentor: read where recipientId == personId(); update ONLY acknowledged & acknowledgedAt

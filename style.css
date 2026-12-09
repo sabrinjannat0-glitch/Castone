@@ -5422,3 +5422,171 @@ body {
     font-size: 12px;
   }
 }
+
+/* ============================================================
+   MENTOR GROUP CHAT UI, MUTE PICKER & MEMBERS MODAL
+   ============================================================ */
+.messenger-thread-item.group-thread {
+  background: linear-gradient(135deg, #f0f7ff 0%, #ffffff 100%);
+  border-left: 3px solid #1c5bbf;
+}
+.messenger-thread-item.group-thread.active {
+  background: #e0edff;
+}
+.messenger-thread-avatar.group-avatar {
+  background: #1c5bbf;
+  color: #ffffff;
+  font-size: 16px;
+}
+.messenger-thread-role-pill.group-pill {
+  background: #dbeafe;
+  color: #1e40af;
+}
+.messenger-thread-unread-pill.muted-unread {
+  background: #cbd5e1;
+  color: #334155;
+}
+.messenger-muted-icon {
+  font-size: 12px;
+  margin-left: 4px;
+  opacity: 0.8;
+}
+
+.btn-group-header-action {
+  background: #f1f5f9;
+  color: #1e293b;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease;
+}
+.btn-group-header-action:hover {
+  background: #e2e8f0;
+}
+.btn-group-header-action.is-muted {
+  background: #fef2f2;
+  color: #b91c1c;
+  border-color: #fecaca;
+}
+
+.chat-system-notice {
+  align-self: center;
+  text-align: center;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #475569;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  border-radius: 999px;
+  padding: 4px 12px;
+  margin: 6px auto;
+  max-width: 88%;
+}
+.chat-sender-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #334155;
+  margin-bottom: 3px;
+}
+.chat-sender-role-badge {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1px 6px;
+  border-radius: 999px;
+  text-transform: uppercase;
+}
+.chat-sender-role-badge.mentor {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+.group-mute-options-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.group-mute-option-btn {
+  width: 100%;
+  text-align: left;
+  padding: 11px 14px;
+  border-radius: 10px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  color: #0f172a;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.group-mute-option-btn:hover {
+  background: #eff6ff;
+  border-color: #93c5fd;
+}
+.group-mute-option-btn.unmute-btn {
+  background: #f0fdf4;
+  border-color: #86efac;
+  color: #166534;
+}
+
+.group-info-summary-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid #e2e8f0;
+}
+.group-members-list {
+  max-height: 300px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.group-member-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #ffffff;
+}
+.group-member-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.group-member-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #0f172a;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.group-admin-pill {
+  font-size: 10.5px;
+  font-weight: 800;
+  background: #dbeafe;
+  color: #1d4ed8;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+@media (max-width: 520px) {
+  .btn-group-header-action {
+    padding: 4px 8px;
+    font-size: 11.5px;
+  }
+}
